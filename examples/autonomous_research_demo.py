@@ -26,7 +26,7 @@ from financial_research_agent.providers.news import NewsArticle, NewsRequest, Ne
 from financial_research_agent.providers.sec_edgar import (
     SecCompany, SecEdgarProvider, SecExcerpt, SecFiling, SecFilingRequest, SecFilingsResult,
 )
-from financial_research_agent.providers.yahoo_finance import YahooFinanceProvider
+from financial_research_agent.config import create_market_data_provider
 from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.calculator import CalculatorTool
 from financial_research_agent.tools.market_data import MarketDataTool
@@ -137,7 +137,7 @@ def build_tools(scenario: str) -> ToolRegistry:
     except ValueError:
         sec = None  # No approved SEC contact is configured.
     return ToolRegistry(
-        market_data=MarketDataTool(YahooFinanceProvider()), calculator=calculator,
+        market_data=MarketDataTool(create_market_data_provider()), calculator=calculator,
         news=NewsTool(DoJPressReleaseProvider()), sec_filings=sec,
     )
 

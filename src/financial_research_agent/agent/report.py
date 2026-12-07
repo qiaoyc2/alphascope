@@ -502,6 +502,14 @@ def render_report_markdown(report: ResearchReport) -> str:
                 lines.append(
                     f"  - {_markdown_text(endpoint.ticker + currency)} {endpoint.start_price:g} to {endpoint.end_price:g}"
                 )
+    for metric in report.metrics:
+        if isinstance(metric, MarketMetric) and metric.provider:
+            lines.append(f"- Price provider: {_markdown_text(metric.provider)}; feed: {_markdown_text(metric.feed or 'not specified')}; "
+                         f"adjustment: {_markdown_text(metric.adjustment or 'not specified')}.")
+            if metric.benchmark_provider:
+                lines.append(f"- Benchmark provider: {_markdown_text(metric.benchmark_provider)}; feed: {_markdown_text(metric.benchmark_feed or 'not specified')}.")
+            for warning in metric.coverage_warnings:
+                lines.append(f"- {_markdown_text(warning)}")
     if report.hypotheses:
         lines.extend(["", "## Hypotheses", "", "These proposed explanations remain unverified.", ""])
         for hypothesis in report.hypotheses:

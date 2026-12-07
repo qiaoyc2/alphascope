@@ -103,3 +103,15 @@ evidence, scope and caveats when drafting fails. Use `--from-run` with a full
 `ResearchRun` JSON file to reuse research and `--deterministic-report` to skip
 drafting. File export requires `--overwrite` to replace an existing report.
 See [M6 validation](docs/m6_validation.md) for the API, checks and results.
+
+### M7A historical market data
+
+Yahoo remains the default. To activate Alpaca, put local credentials in the
+Git-ignored `.env` and set `MARKET_DATA_PROVIDER=alpaca`. The same `market_data`
+research tool then uses explicit SIP/IEX feed and raw/all adjustment settings.
+See [M7A validation](docs/m7a_validation.md) for semantics and free-tier limits.
+
+```powershell
+.\.venv\Scripts\python.exe examples\market_data_comparison_demo.py --ticker GOOGL --start 2026-08-28 --end 2026-10-12 --provider alpaca
+# Add --compare only when you want a second provider request; --json preserves bars and provenance.
+```

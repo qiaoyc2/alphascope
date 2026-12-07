@@ -144,6 +144,12 @@ class YahooFinanceProvider:
                 source_url=source_url,
                 retrieved_at=utc_now(),
                 adjustment_policy=self.adjustment_policy,
+                raw_methodology="yahoo_close_split_adjusted",
+                adjusted_methodology="yahoo_adjusted_close_split_dividend_methodology",
+                volume_adjustment="Yahoo supplied volume; split methodology not independently verified",
+                market_timezone=str(getattr(frame.index, "tz", None) or "provider-local dates"),
+                coverage_warnings=["Trading-calendar completeness unverified.",
+                    "Yahoo Close may already reflect splits; raw_close is the legacy field name, not equivalence to Alpaca raw."],
             )
         except ValidationError as exc:
             raise MarketDataError(

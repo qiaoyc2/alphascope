@@ -43,16 +43,23 @@ def _market_finding(result: ToolResult) -> Finding:
             f"{item.stock_ticker} {item.stock_return_pct:+.2f}% vs {item.benchmark_ticker} "
             f"{item.benchmark_return_pct:+.2f}% from {item.effective_start_date} to {item.effective_end_date} "
             f"({item.price_basis}, {item.relative_performance_percentage_points:+.2f} percentage points relative)."
+            f" Providers: {item.stock_provider}, {item.benchmark_provider}; "
+            f"feeds: {item.stock_feed or 'not specified'}, {item.benchmark_feed or 'not specified'}; "
+            f"methodology: {item.basis_methodology or item.adjustment_policy or 'not specified'}."
         )
         return Finding(summary, facts=(SourceFact(summary, str(item.stock_source_url), item.stock_retrieved_at),))
     history = PriceHistory.model_validate(data)
     if len(history.bars) < 2:
         return Finding(f"{history.ticker} has only one price observation in the requested range.", ObservationOutcome.INCOMPLETE)
     first, last = history.bars[0], history.bars[-1]
-    change = percentage_return(first.adjusted_close, last.adjusted_close)
+    basis = history.default_price_basis
+    prices = history.closes(basis)
+    change = percentage_return(prices[first.trading_date], prices[last.trading_date])
     summary = (
         f"{history.ticker} returned {change:+.2f}% from {first.trading_date} to {last.trading_date} "
-        f"(adjusted close {first.adjusted_close:g} to {last.adjusted_close:g}, {len(history.bars)} sessions)."
+        f"({basis.value.replace('_', ' ')} {prices[first.trading_date]:g} to {prices[last.trading_date]:g}, {len(history.bars)} sessions)."
+        f" Provider: {history.provider}; feed: {history.requested_feed or 'not specified'}; "
+        f"adjustment: {history.adjustment_mode or history.adjustment_policy}."
     )
     return Finding(summary, facts=(SourceFact(summary, str(history.source_url), history.retrieved_at),))
 

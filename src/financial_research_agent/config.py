@@ -11,7 +11,7 @@ from typing import Literal, Self
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from financial_research_agent.providers.llm import LLMProvider
 
@@ -86,3 +86,44 @@ def open_llm_provider(settings: LLMSettings) -> Iterator[LLMProvider]:
 
     with OllamaProvider(LLMSettings.model_validate(settings.model_dump())) as provider:
         yield provider
+
+
+class MarketDataSettings(BaseModel):
+    """Explicit opt-in; absence of Alpaca credentials never changes Yahoo selection."""
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+    provider: Literal["yahoo", "alpaca"] = "yahoo"
+    api_key_id: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    api_secret_key: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    base_url: str = "https://data.alpaca.markets"
+    feed: Literal["sip", "iex"] = "sip"
+    adjustment: Literal["raw", "all"] = "all"
+    timeout_seconds: float = Field(default=10, gt=0, le=60, allow_inf_nan=False)
+    max_retries: int = Field(default=1, ge=0, le=2)
+    max_pages: int = Field(default=20, ge=1, le=100)
+    page_limit: int = Field(default=1000, ge=1, le=10000)
+
+    @model_validator(mode="after")
+    def data_origin_only(self) -> Self:
+        if self.base_url.rstrip("/") != "https://data.alpaca.markets":
+            raise ValueError("ALPACA_DATA_BASE_URL must be the official HTTPS market-data origin")
+        return self
+
+
+def load_market_data_settings(env_file: Path | str | None = None) -> MarketDataSettings:
+    path = Path(env_file) if env_file is not None else Path(__file__).resolve().parents[2] / ".env"
+    load_dotenv(path, override=False, interpolate=False, encoding="utf-8-sig")
+    fields = {
+        "MARKET_DATA_PROVIDER": "provider", "ALPACA_API_KEY_ID": "api_key_id",
+        "ALPACA_API_SECRET_KEY": "api_secret_key", "ALPACA_DATA_BASE_URL": "base_url",
+        "ALPACA_STOCK_FEED": "feed", "ALPACA_ADJUSTMENT": "adjustment",
+    }
+    return MarketDataSettings.model_validate({field: os.environ[key] for key, field in fields.items() if key in os.environ})
+
+
+def create_market_data_provider(settings: MarketDataSettings | None = None):
+    settings = settings or load_market_data_settings()
+    if settings.provider == "alpaca":
+        from financial_research_agent.providers.alpaca import AlpacaProvider
+        return AlpacaProvider(settings)
+    from financial_research_agent.providers.yahoo_finance import YahooFinanceProvider
+    return YahooFinanceProvider(timeout_seconds=settings.timeout_seconds)

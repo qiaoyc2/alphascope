@@ -35,13 +35,15 @@ class MovementReading:
     effective_dates: tuple[date, date] | None = None
     adjustment_policy: str | None = None
     session_count: int | None = None
+    feed: str | None = None
+    currency: str | None = None
 
     @property
     def scope(self) -> tuple:
         item = self.measurement
         return (
             item.ticker.casefold(), item.start_date, item.end_date, self.effective_dates,
-            self.price_basis, self.adjustment_policy, (item.benchmark or "").casefold(),
+            self.price_basis, self.adjustment_policy, (item.benchmark or "").casefold(), self.feed, self.currency,
         )
 
 
@@ -67,20 +69,20 @@ def market_reading(observation: Observation, result: ToolResult) -> MovementRead
         )
         return MovementReading(
             observation, movement, item.price_basis, (item.effective_start_date, item.effective_end_date),
-            item.adjustment_policy if item.price_basis is PriceBasis.ADJUSTED_CLOSE else None,
-            session_count=item.common_session_count,
+            item.basis_methodology or (item.adjustment_policy if item.price_basis is PriceBasis.ADJUSTED_CLOSE else None),
+            session_count=item.common_session_count, feed=item.stock_feed, currency=item.stock_currency,
         )
     if kind == "price_history":
         history = PriceHistory.model_validate(data)
         if len(history.bars) >= 2:
             movement = MarketMovement(
                 ticker=history.ticker, start_date=history.requested_start_date, end_date=history.requested_end_date,
-                return_pct=percentage_return(history.bars[0].adjusted_close, history.bars[-1].adjusted_close),
+                return_pct=percentage_return(*[history.closes(history.default_price_basis)[day] for day in (history.actual_start_date, history.actual_end_date)]),
             )
             return MovementReading(
-                observation, movement, PriceBasis.ADJUSTED_CLOSE,
-                (history.actual_start_date, history.actual_end_date), history.adjustment_policy,
-                session_count=len(history.bars),
+                observation, movement, history.default_price_basis,
+                (history.actual_start_date, history.actual_end_date), history.methodology(history.default_price_basis),
+                session_count=len(history.bars), feed=history.actual_feed or history.requested_feed, currency=history.currency,
             )
     return None
 

@@ -238,6 +238,9 @@ def _retrieve(
                               or result.data.get("price_basis") != args["price_basis"]
                               or result.data.get("benchmark_source_url") not in {str(url) for url in urls}):
                 raise ValueError("benchmark scope or provenance differs")
+            assess.limitations.extend(result.data.get("coverage_warnings", []))
+            if result.data.get("provider") == "alpaca":
+                assess.limitations.append("Provider agreement does not establish independent verification; upstream sources may overlap.")
             item.movement = market_reading(observation, result)
             goal = state.goal
             if goal.ticker and goal.ticker.upper() != args["ticker"]:

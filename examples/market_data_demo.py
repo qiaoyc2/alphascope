@@ -6,7 +6,8 @@ import argparse
 from datetime import date, timedelta
 
 from financial_research_agent.models import ResearchAction
-from financial_research_agent.providers.yahoo_finance import YahooFinanceProvider
+from financial_research_agent.providers.market_data import PriceHistory
+from financial_research_agent.config import create_market_data_provider
 from financial_research_agent.tools.calculator import CalculatorTool
 from financial_research_agent.tools.market_data import MarketDataTool
 
@@ -19,7 +20,7 @@ def main() -> int:
     parser.add_argument("--end", type=date.fromisoformat, default=date.today())
     args = parser.parse_args()
 
-    market = MarketDataTool(YahooFinanceProvider())
+    market = MarketDataTool(create_market_data_provider())
     stock = market.get_history(
         action_id="demo-stock",
         ticker=args.ticker,
@@ -30,6 +31,8 @@ def main() -> int:
         print(f"Market data failed: {stock.error.code}: {stock.error.message}")
         return 1
     bars = stock.data["bars"]
+    history = PriceHistory.model_validate({k: v for k, v in stock.data.items() if k != "kind"})
+    prices = list(history.closes(history.default_price_basis).values())
     print(
         f"{stock.data['ticker']} daily prices: {bars[0]['trading_date']} to "
         f"{bars[-1]['trading_date']} ({len(bars)} sessions)"
@@ -43,9 +46,9 @@ def main() -> int:
             purpose="Calculate adjusted closing-price return",
             arguments={
                 "operation": "percentage_return",
-                "starting_price": bars[0]["adjusted_close"],
-                "ending_price": bars[-1]["adjusted_close"],
-                "price_basis": "adjusted_close",
+                "starting_price": prices[0],
+                "ending_price": prices[-1],
+                "price_basis": history.default_price_basis.value,
                 "effective_start_date": bars[0]["trading_date"],
                 "effective_end_date": bars[-1]["trading_date"],
                 "source_result_ids": [stock.result_id],
@@ -53,7 +56,7 @@ def main() -> int:
         )
     )
     if price_return.success:
-        print(f"Adjusted closing-price return: {price_return.data['value']:.2f}%")
+        print(f"Closing-price return: {price_return.data['value']:.2f}%")
 
     volatility = calculator.execute(
         ResearchAction(
@@ -62,8 +65,8 @@ def main() -> int:
             purpose="Calculate historical volatility",
             arguments={
                 "operation": "historical_volatility",
-                "prices": [bar["adjusted_close"] for bar in bars],
-                "price_basis": "adjusted_close",
+                "prices": prices,
+                "price_basis": history.default_price_basis.value,
                 "effective_start_date": bars[0]["trading_date"],
                 "effective_end_date": bars[-1]["trading_date"],
                 "source_result_ids": [stock.result_id],
@@ -79,6 +82,7 @@ def main() -> int:
         action_id="demo-benchmark",
         ticker=args.ticker,
         benchmark=args.benchmark,
+        price_basis=history.default_price_basis,
         start_date=args.start,
         end_date=args.end,
     )

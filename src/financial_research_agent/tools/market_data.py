@@ -56,6 +56,10 @@ class BenchmarkComparison(ResearchModel):
     stock_retrieved_at: datetime
     benchmark_retrieved_at: datetime
     adjustment_policy: str | None = None
+    basis_methodology: str | None = None
+    stock_feed: str | None = None
+    benchmark_feed: str | None = None
+    coverage_warnings: list[str] = Field(default_factory=list)
 
 
 def compare_histories(
@@ -73,6 +77,12 @@ def compare_histories(
         raise MarketDataError(
             MarketDataErrorCode.INVALID_PROVIDER_DATA, "Histories use different adjustment policies"
         )
+    if stock.methodology(basis) != benchmark.methodology(basis):
+        raise MarketDataError(MarketDataErrorCode.INVALID_PRICE_BASIS, "Price methodologies differ")
+    if (stock.actual_feed or stock.requested_feed) != (benchmark.actual_feed or benchmark.requested_feed):
+        raise MarketDataError(MarketDataErrorCode.INVALID_PRICE_BASIS, "Feed coverage differs")
+    if stock.currency != benchmark.currency:
+        raise MarketDataError(MarketDataErrorCode.INVALID_PRICE_BASIS, "Price currencies differ")
     stock_prices = stock.closes(basis)
     benchmark_prices = benchmark.closes(basis)
     common_dates = sorted(stock_prices.keys() & benchmark_prices.keys())
@@ -114,6 +124,10 @@ def compare_histories(
         stock_retrieved_at=stock.retrieved_at,
         benchmark_retrieved_at=benchmark.retrieved_at,
         adjustment_policy=stock.adjustment_policy,
+        basis_methodology=stock.methodology(basis),
+        stock_feed=stock.actual_feed or stock.requested_feed,
+        benchmark_feed=benchmark.actual_feed or benchmark.requested_feed,
+        coverage_warnings=list(dict.fromkeys(stock.coverage_warnings + benchmark.coverage_warnings)),
     )
 
 
@@ -169,6 +183,7 @@ class MarketDataTool:
             request = self._request(ticker, start_date, end_date)
             api_calls = 1
             history = self._validate_response(self.provider.get_price_history(request), request)
+            api_calls = history.request_count if history.request_count is not None else api_calls
         except MarketDataError as exc:
             return self._failure(action_id, exc, started_at, api_calls)
         return ToolResult(
@@ -208,10 +223,12 @@ class MarketDataTool:
             stock = self._validate_response(
                 self.provider.get_price_history(stock_request), stock_request
             )
-            api_calls = 2
+            stock_calls = stock.request_count if stock.request_count is not None else 1
+            api_calls = stock_calls + 1
             benchmark_history = self._validate_response(
                 self.provider.get_price_history(benchmark_request), benchmark_request
             )
+            api_calls = stock_calls + (benchmark_history.request_count if benchmark_history.request_count is not None else 1)
             comparison = compare_histories(stock, benchmark_history, basis)
         except MarketDataError as exc:
             return self._failure(action_id, exc, started_at, api_calls)
@@ -236,6 +253,8 @@ class MarketDataTool:
     def _failure(
         self, action_id: str, error: MarketDataError, started_at: datetime, api_calls: int
     ) -> ToolResult:
+        if error.request_count is not None:
+            api_calls = max(0, api_calls - 1) + error.request_count
         return ToolResult(
             result_id=str(uuid4()),
             action_id=action_id,
