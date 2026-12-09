@@ -29,7 +29,9 @@ def test_valid_decision_and_tool_contract_names():
     result = LLMDecision.model_validate(decision_data())
     assert result.premise_valid is None
     assert result.next_tool == MarketDataTool.name
-    assert set(ToolName) == {tool.name for tool in (MarketDataTool, CalculatorTool, SecFilingsTool, NewsTool)}
+    assert set(ToolName) == {tool.name for tool in (MarketDataTool, CalculatorTool, SecFilingsTool, NewsTool)} | {
+        ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT,
+    }
 
 
 @pytest.mark.parametrize("changes", [

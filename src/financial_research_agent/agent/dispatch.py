@@ -1,4 +1,4 @@
-"""Map vetted research actions to the four read-only tool interfaces."""
+"""Map vetted research actions to the read-only tool interfaces."""
 
 from __future__ import annotations
 
@@ -7,16 +7,21 @@ from datetime import date
 
 from pydantic import JsonValue
 
+from financial_research_agent.agent.budget import RunBudget
 from financial_research_agent.models import (
-    ActionStatus, ObservationProvenance, ResearchAction, ResearchState, ToolResult,
+    ActionStatus, ObservationProvenance, ResearchAction, ResearchState, ResearchType, ToolResult,
 )
 from financial_research_agent.providers.market_data import PriceBasis
+from financial_research_agent.providers.web_search import WEB_TOOLS, WebSearchRequest
 from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.calculator import CalculatorTool
 from financial_research_agent.tools.market_data import MarketDataTool
 from financial_research_agent.tools.news import NewsTool
 from financial_research_agent.tools.planning import action_fingerprint, validate_tool_arguments
 from financial_research_agent.tools.sec_filings import SecFilingsTool
+from financial_research_agent.tools.web_search import (
+    WebResearchTool, attempted_source_ids, available_source_ids, source_for_extraction,
+)
 
 
 class ActionRejected(ValueError):
@@ -31,16 +36,19 @@ class ToolRegistry:
     def __init__(
         self, *, market_data: MarketDataTool | None = None, calculator: CalculatorTool | None = None,
         sec_filings: SecFilingsTool | None = None, news: NewsTool | None = None,
+        web: WebResearchTool | None = None,
         provenance: Mapping[ToolName, ObservationProvenance] | None = None,
     ):
         self.market_data = market_data
         self.calculator = calculator
         self.sec_filings = sec_filings
         self.news = news
+        self.web = web
         self._enabled = tuple(
             tool for tool, handler in (
                 (ToolName.MARKET_DATA, market_data), (ToolName.CALCULATOR, calculator),
                 (ToolName.SEC_FILINGS, sec_filings), (ToolName.NEWS, news),
+                (ToolName.WEB_SEARCH, web), (ToolName.WEB_EXTRACT, web),
             ) if handler is not None
         )
         self._provenance = dict(provenance or {})
@@ -49,20 +57,42 @@ class ToolRegistry:
     def enabled(self) -> tuple[ToolName, ...]:
         return self._enabled
 
+    def available(self, state: ResearchState, budget: RunBudget) -> tuple[ToolName, ...]:
+        if self.web is None:
+            return self.enabled
+        return tuple(tool for tool in self.enabled if tool not in WEB_TOOLS or (
+            state.goal.research_type is not ResearchType.PRICE_COMPARISON
+            and self.web.available(tool, budget)
+            and (tool is not ToolName.WEB_EXTRACT or available_source_ids(state))
+        ))
+
     def provenance(self, tool: ToolName) -> ObservationProvenance:
         if tool is ToolName.CALCULATOR:
             return ObservationProvenance.DERIVED
         return self._provenance.get(tool, ObservationProvenance.LIVE_PROVIDER)
 
     def authorize(
-        self, tool: ToolName, arguments: dict[str, JsonValue], state: ResearchState,
+        self, tool: ToolName, arguments: dict[str, JsonValue], state: ResearchState, *, budget: RunBudget | None = None,
     ) -> dict[str, JsonValue]:
         if tool not in self.enabled:
             raise ActionRejected("tool_unavailable", "The proposed tool is unavailable in this run.")
         try:
             args = validate_tool_arguments(tool, arguments, state)
+            if tool is ToolName.WEB_SEARCH and self.web is not None:
+                args["max_results"] = min(args["max_results"], self.web.settings.max_results)
+            if tool is ToolName.WEB_EXTRACT:
+                for source_id in args["source_ids"]:
+                    source_for_extraction(state, source_id)
         except (ValueError, TypeError):
             raise ActionRejected("invalid_arguments", "Arguments failed the registered tool contract.") from None
+        if tool is ToolName.WEB_EXTRACT and attempted_source_ids(state).intersection(args["source_ids"]):
+            raise ActionRejected("duplicate_action", "Extraction was already attempted for a requested source.")
+        if tool in WEB_TOOLS and (budget is None or tool not in self.available(state, budget)):
+            if budget is not None and self.web is not None and self.web.credits_exhausted(budget):
+                raise ActionRejected("web_credit_limit", "The web credit limit was reached.")
+            raise ActionRejected("web_unavailable", "The web tool is unavailable for this scope or remaining budget.")
+        if tool is ToolName.WEB_EXTRACT and not self.web.available(tool, budget, url_count=len(args["source_ids"])):
+            raise ActionRejected("web_batch_limit", "The requested extraction batch exceeds the remaining web budget.")
         current = action_fingerprint(tool, args)
         for prior in state.completed_actions:
             if prior.tool_name != tool:
@@ -76,14 +106,22 @@ class ToolRegistry:
 
         return args
 
-    def execute(self, state: ResearchState, action: ResearchAction) -> ToolResult:
+    def execute(self, state: ResearchState, action: ResearchAction, *, budget: RunBudget | None = None) -> ToolResult:
         if action.status is not ActionStatus.PLANNED or action not in state.planned_actions:
             raise ActionRejected("unregistered_action", "Record the validated action before dispatch.")
         try:
             tool = ToolName(action.tool_name)
         except ValueError:
             raise ActionRejected("unknown_tool", "The action names an unknown research tool.") from None
-        args = self.authorize(tool, action.arguments, state)
+        args = self.authorize(tool, action.arguments, state, budget=budget)
+
+        if tool is ToolName.WEB_SEARCH:
+            assert self.web is not None and budget is not None
+            return self.web.search(action.action_id, WebSearchRequest.model_validate(args), budget)
+        if tool is ToolName.WEB_EXTRACT:
+            assert self.web is not None and budget is not None
+            hits = [source_for_extraction(state, key) for key in args["source_ids"]]
+            return self.web.extract(action.action_id, hits, budget)
 
         if tool is ToolName.MARKET_DATA:
             assert self.market_data is not None

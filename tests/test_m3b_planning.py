@@ -340,7 +340,7 @@ def test_rejects_malformed_tool_arguments(tool, args):
 
 def test_unknown_tool_is_schema_invalid_and_premature_causal_action_is_rejected():
     with pytest.raises(ValidationError):
-        PlanProposal.model_validate(proposal(next_tool="web_search"))
+        PlanProposal.model_validate(proposal(next_tool="fetch_url"))
     with pytest.raises(PlanValidationError, match="scoped ticker and dates"):
         ResearchPlanner(MockProvider(scoped_proposal(next_tool="news"))).plan(
             ResearchState(goal=price_goal())

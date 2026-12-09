@@ -11,9 +11,11 @@ from typing import Protocol, TypeVar, runtime_checkable
 from pydantic import Field
 
 from financial_research_agent.models import ResearchModel
+from financial_research_agent.config import WebSearchSettings
 from financial_research_agent.providers.llm import (
     DecisionT, LLMError, LLMPerformance, LLMProvider, StructuredLLMResult,
 )
+from financial_research_agent.providers.web_search import MonthlyReservation, ProviderUsage, WebErrorCode, WebProviderError
 
 
 T = TypeVar("T")
@@ -36,6 +38,26 @@ class LLMRequestBudgetExceeded(Exception):
     """No further requests may be sent to the language model."""
 
 
+class WebAttempt(ResearchModel):
+    tool: str
+    urls: int
+    reserved_credits: int
+    reported_credits: float | None = None
+    request_id: str | None = None
+    seconds: float | None = None
+    error: WebErrorCode | None = None
+
+
+class WebUsage(ResearchModel):
+    attempts: list[WebAttempt] = Field(default_factory=list)
+    reserved_credits: int = 0
+    reported_credits: float | None = None
+    search_attempts: int = 0
+    extraction_attempts: int = 0
+    extraction_urls: int = 0
+    blocked_reason: WebErrorCode | None = None
+
+
 class RunBudget:
     def __init__(self, limits: ResearchLimits, clock: Callable[[], float] = monotonic):
         self.limits = limits
@@ -43,6 +65,7 @@ class RunBudget:
         self.started = clock()
         self._llm_requests = 0
         self._lock = Lock()
+        self._web = WebUsage()
 
     @property
     def elapsed(self) -> float:
@@ -66,6 +89,55 @@ class RunBudget:
                 raise LLMRequestBudgetExceeded
             self._llm_requests += 1
             return remaining
+
+    @property
+    def web_usage(self) -> WebUsage:
+        with self._lock:
+            return self._web.model_copy(deep=True)
+
+    def web_available(self, tool: str, credits: int, settings: WebSearchSettings, *, urls: int = 0) -> bool:
+        with self._lock:
+            return self._web_fits(tool, credits, urls, settings)
+
+    def _web_fits(self, tool: str, credits: int, urls: int, settings: WebSearchSettings) -> bool:
+        return (
+            self._web.blocked_reason is None and self._web.reserved_credits + credits <= settings.max_credits
+            and self._web.extraction_urls + urls <= settings.max_extract_urls
+            and (tool != "web_search" or self._web.search_attempts < settings.max_search_calls)
+        )
+
+    def reserve_web_request(
+        self, tool: str, urls: int, credits: int, settings: WebSearchSettings,
+        reserve_monthly: MonthlyReservation | None,
+    ) -> tuple[WebAttempt, float]:
+        with self._lock:
+            self.remaining_time()
+            if not self._web_fits(tool, credits, urls, settings):
+                raise WebProviderError(self._web.blocked_reason or WebErrorCode.BUDGET)
+            if reserve_monthly is not None and not reserve_monthly(credits):
+                self._web.blocked_reason = WebErrorCode.BUDGET
+                raise WebProviderError(WebErrorCode.BUDGET)
+            entry = WebAttempt(tool=tool, urls=urls, reserved_credits=credits)
+            self._web.attempts.append(entry)
+            self._web.reserved_credits += credits
+            self._web.search_attempts += int(tool == "web_search")
+            self._web.extraction_attempts += int(tool == "web_extract")
+            self._web.extraction_urls += urls
+            return entry, self.remaining_time()
+
+    def finish_web_request(
+        self, entry: WebAttempt, seconds: float, usage: ProviderUsage | None, error: WebErrorCode | None,
+    ) -> None:
+        with self._lock:
+            entry.seconds, entry.error = seconds, error
+            if usage is not None:
+                entry.reported_credits, entry.request_id = usage.credits, usage.request_id
+                if usage.credits is not None:
+                    self._web.reported_credits = (self._web.reported_credits or 0) + usage.credits
+                    if usage.credits > entry.reserved_credits:
+                        self._web.blocked_reason = WebErrorCode.BUDGET
+            if error in {WebErrorCode.QUOTA, WebErrorCode.RATE_LIMIT, WebErrorCode.AUTHENTICATION}:
+                self._web.blocked_reason = error
 
     def call(self, operation: Callable[[], T]) -> T:
         """Bound the wait and ignore any late result from a synchronous provider."""

@@ -275,17 +275,29 @@ def run_suite(cases: tuple[EvalCase, ...] = CASES, *, provider: LLMProvider | No
 
 
 def main(argv: list[str] | None = None) -> int:
+    from evals.run_web_evals import CASES as WEB_CASES, print_web_suite, run_web_suite
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("offline", "local"), default="offline")
-    parser.add_argument("--case", action="append", choices=[case.case_id for case in CASES])
+    parser.add_argument("--case", action="append", choices=[*[case.case_id for case in CASES], *WEB_CASES])
     parser.add_argument("--repeat", type=int, choices=range(1, 6))
-    parser.add_argument("--expectations", choices=("m5", "m5.1"), default="m5")
+    parser.add_argument("--expectations", choices=("m5", "m5.1", "m7b"), default="m5")
     parser.add_argument("--live-sources", action="store_true", help="Use approved Yahoo/DOJ providers for applicable local cases.")
     parser.add_argument("--env-file", type=Path, help="Use an existing Ollama settings file in local mode.")
     parser.add_argument("--json", type=Path, metavar="PATH", help="Save metrics and safe structured traces.")
     args = parser.parse_args(argv)
     if args.mode == "offline" and (args.live_sources or args.env_file):
         parser.error("offline mode only uses frozen fixtures and requires no settings")
+    if args.expectations == "m7b":
+        if args.mode != "offline" or args.repeat not in {None, 1} or (args.case and set(args.case) - WEB_CASES.keys()):
+            parser.error("M7B evaluations use the frozen offline cases A through J")
+        report = run_web_suite(tuple(args.case or WEB_CASES))
+        print_web_suite(report)
+        if args.json:
+            args.json.write_text(json.dumps(report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        return 0 if report["passed"] == report["total"] else 1
+    if args.case and set(args.case) - {case.case_id for case in CASES}:
+        parser.error("M5 and M5.1 use the frozen E-series cases")
     ids = args.case or (LOCAL_CASE_IDS if args.mode == "local" else [case.case_id for case in CASES])
     cases = tuple(case for case in CASES if case.case_id in ids)
     if args.mode == "local":

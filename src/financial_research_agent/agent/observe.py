@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from financial_research_agent.agent.hypotheses import incomplete_sec_excerpt
 from financial_research_agent.agent.planning import record_observation
+from financial_research_agent.agent.web_evidence import WebLeadRole, assess_web_record, linked_web_records, reported_statement
 from financial_research_agent.models import (
     Evidence, Observation, ObservationOutcome, ObservationProvenance,
     ResearchAction, ResearchState, ToolResult,
@@ -15,6 +16,7 @@ from financial_research_agent.models import (
 from financial_research_agent.providers.market_data import PriceHistory
 from financial_research_agent.providers.news import NewsSearchResult
 from financial_research_agent.providers.sec_edgar import SecFilingsResult
+from financial_research_agent.providers.web_search import WEB_TOOLS
 from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.calculator import percentage_return
 from financial_research_agent.tools.market_data import BenchmarkComparison
@@ -109,7 +111,36 @@ def _filing_finding(result: ToolResult) -> Finding:
     return Finding(summary, facts=facts)
 
 
-def describe_result(result: ToolResult, provenance: ObservationProvenance) -> Finding:
+def _web_finding(result: ToolResult, state: ResearchState) -> Finding:
+    records = linked_web_records(result, state)
+    if not records:
+        return Finding("The web search returned no usable source metadata.", ObservationOutcome.EMPTY)
+    facts = []
+    for hit, extraction, provider in records:
+        coverage = assess_web_record(state.goal, hit, extraction, provider)
+        if not coverage.as_of_eligible:
+            continue
+        if extraction is None:
+            claim = f"Search discovered {hit.publisher or hit.domain} source titled “{hit.title}”."
+        elif extraction.status == "bounded_excerpt":
+            in_scope = coverage.date_scope in {"inside", "undated_scope"} or (
+                coverage.date_scope == "outside" and state.goal.allow_retrospective_web
+            )
+            statement = reported_statement(hit, extraction, state.goal) if in_scope and coverage.lead_role in {
+                WebLeadRole.DIRECT, WebLeadRole.CONTEXT,
+            } else None
+            claim = statement or f"Bounded source text retrieved from {hit.publisher or hit.domain}."
+        else:
+            continue
+        facts.append(SourceFact(claim, hit.url, coverage.retrieved_at))
+    label = "search source record(s)" if result.tool_name == ToolName.WEB_SEARCH else "source extraction result(s)"
+    return Finding(f"Recorded {len(records)} {label}. See source coverage and publication limitations.",
+                   ObservationOutcome.INCOMPLETE, tuple(facts))
+
+
+def describe_result(
+    result: ToolResult, provenance: ObservationProvenance, state: ResearchState | None = None,
+) -> Finding:
     if not result.success:
         assert result.error is not None
         return Finding(f"{result.tool_name} did not provide evidence ({result.error.code}).", ObservationOutcome.FAILED)
@@ -119,6 +150,10 @@ def describe_result(result: ToolResult, provenance: ObservationProvenance) -> Fi
         return _news_finding(result, provenance)
     if result.tool_name == ToolName.SEC_FILINGS:
         return _filing_finding(result)
+    if result.tool_name in WEB_TOOLS:
+        if state is None:
+            raise ValueError("web observations require research state")
+        return _web_finding(result, state)
     data = result.data
     value = data.get("value", data.get("correlation"))
     output = f"{value:g} {data.get('unit', '')}" if isinstance(value, int | float) else "a calculated series"
@@ -135,7 +170,7 @@ def observe_result(
     result = ToolResult.model_validate(result)
     if result.action_id != action.action_id or result.tool_name != action.tool_name:
         raise ValueError("tool result does not match the dispatched action")
-    finding = describe_result(result, provenance)
+    finding = describe_result(result, provenance, state)
     observation = Observation(
         observation_id="o-" + uuid4().hex[:12], action_id=action.action_id, result_id=result.result_id,
         summary=finding.summary, provenance=provenance, outcome=finding.outcome,

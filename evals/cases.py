@@ -228,20 +228,23 @@ class ScriptedProvider:
         self.responses = iter(json.loads(case.offline_proposals_json))
 
     def generate(self, prompt, schema):
-        item = next(self.responses, None)
-        performance = LLMPerformance(
-            model="scripted", request_duration_seconds=0, total_duration_seconds=0, attempts=1,
-            validation_passed=True,
-        )
-        try:
-            decision = schema.model_validate(item)
-        except ValidationError:
-            raise LLMError(
-                "Offline response did not validate.", performance.model_copy(update={
-                    "error_category": LLMErrorCategory.SCHEMA_VALIDATION, "validation_passed": False,
-                }), proposal=ProposalMetadata.from_payload(item),
-            ) from None
-        return StructuredLLMResult[schema](decision=decision, performance=performance)
+        return scripted_result(next(self.responses, None), schema)
+
+
+def scripted_result(item, schema):
+    performance = LLMPerformance(
+        model="scripted", request_duration_seconds=0, total_duration_seconds=0, attempts=1,
+        validation_passed=True,
+    )
+    try:
+        decision = schema.model_validate(item)
+    except ValidationError:
+        raise LLMError(
+            "Offline response did not validate.", performance.model_copy(update={
+                "error_category": LLMErrorCategory.SCHEMA_VALIDATION, "validation_passed": False,
+            }), proposal=ProposalMetadata.from_payload(item),
+        ) from None
+    return StructuredLLMResult[schema](decision=decision, performance=performance)
 
 
 class _Prices(FixturePrices):

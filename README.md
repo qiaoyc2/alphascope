@@ -115,3 +115,15 @@ See [M7A validation](docs/m7a_validation.md) for semantics and free-tier limits.
 .\.venv\Scripts\python.exe examples\market_data_comparison_demo.py --ticker GOOGL --start 2026-08-28 --end 2026-10-12 --provider alpaca
 # Add --compare only when you want a second provider request; --json preserves bars and provenance.
 ```
+
+### M7B financial web research
+
+The existing research runner can use optional Tavily search and bounded source
+extraction to investigate public financial events. Web tools are disabled by
+default. See the [M7B validation and setup guide](docs/m7b_validation.md) for
+free-only settings, publication-date handling, source coverage, and credit limits.
+
+```powershell
+.\.venv\Scripts\python.exe examples\web_research_demo.py --fixture C --report
+.\.venv\Scripts\python.exe evals\run_evals.py --expectations m7b
+```

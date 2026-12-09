@@ -139,7 +139,17 @@ def build_tools(scenario: str) -> ToolRegistry:
     return ToolRegistry(
         market_data=MarketDataTool(create_market_data_provider()), calculator=calculator,
         news=NewsTool(DoJPressReleaseProvider()), sec_filings=sec,
+        web=_configured_web_tool(),
     )
+
+
+def _configured_web_tool():
+    from financial_research_agent.tools.web_search import WebResearchTool
+
+    try:
+        return WebResearchTool.configured()
+    except ValueError:
+        return None
 
 
 def report(run: ResearchRun, scenario: str, machine_readable: bool) -> None:

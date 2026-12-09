@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Generic, Protocol, TypeVar
+from typing import Generic, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -35,6 +35,9 @@ class LLMPerformance(BaseModel):
     attempts: int = Field(ge=1)
     input_tokens: int | None = None
     output_tokens: int | None = None
+    output_token_limit: int | None = Field(default=None, ge=1)
+    termination_reason: Literal["stop", "length", "load", "unload", "other"] | None = None
+    schema_name: str | None = None
     generation_duration_seconds: float | None = None
     tokens_per_second: float | None = None
     validation_passed: bool

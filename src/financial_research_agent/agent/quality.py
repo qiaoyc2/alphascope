@@ -11,8 +11,12 @@ from typing import Self
 from pydantic import Field, model_validator
 
 from financial_research_agent.agent.observe import SourceFact, describe_result
+from financial_research_agent.agent.goal import without_as_of
 from financial_research_agent.agent.premise import (
     MovementReading, PremiseAssessment, assess_premise, comparable_conflicts, market_reading, scoped_readings,
+)
+from financial_research_agent.agent.web_evidence import (
+    PRIMARY_CLASSES, WebLeadRole, WebSourceAssessment, article_groups, assess_web_record, linked_web_records,
 )
 from financial_research_agent.models import (
     Evidence, Observation, ObservationOutcome, ObservationProvenance, ResearchAction, ResearchGoal, ResearchModel,
@@ -20,9 +24,11 @@ from financial_research_agent.models import (
 )
 from financial_research_agent.providers.market_data import PriceBasis
 from financial_research_agent.providers.sec_edgar import SecExcerpt
+from financial_research_agent.providers.web_search import WEB_TOOLS, Extraction, SearchHit
 from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.calculator import calculate_values
 from financial_research_agent.tools.planning import validate_tool_arguments
+from financial_research_agent.tools.web_search import search_capture
 
 
 class QualityStatus(StrEnum):
@@ -71,6 +77,8 @@ class ClaimKind(StrEnum):
     TEMPORAL_ASSOCIATION = "temporal_association"
     HYPOTHESIS = "hypothesis"
     CAUSAL_CONCLUSION = "causal_conclusion"
+    WEB_DISCOVERY = "web_discovery"
+    WEB_REPORT = "web_report"
 
 
 class ResearchFinding(ResearchModel):
@@ -102,6 +110,8 @@ class SourceAssessment(ResearchModel):
     truncated: bool | None = None
     truncation_reason: str | None = None
     duplicate_of: str | None = None
+    web_sources: list[WebSourceAssessment] = Field(default_factory=list)
+    research_summary: str | None = None
 
 
 class EvidenceConflict(ResearchModel):
@@ -114,6 +124,7 @@ class QualityAssessment(ResearchModel):
     goal_satisfied: bool
     recommended_disposition: Disposition
     supported_findings: list[ResearchFinding]
+    research_leads: list[ResearchFinding] = Field(default_factory=list)
     unverified_claims: list[ResearchFinding]
     evidence_checks: list[EvidenceCheck]
     sources: list[SourceAssessment]
@@ -143,6 +154,7 @@ class _Retrieved:
     facts: tuple[SourceFact, ...] = ()
     movement: MovementReading | None = None
     calculation: str | None = None
+    web_records: tuple[tuple[SearchHit, Extraction | None, WebSourceAssessment], ...] = ()
 
 
 _PRIVATE = re.compile(
@@ -217,7 +229,7 @@ def _retrieve(
         if tool is ToolName.CALCULATOR:
             if calculate_values(args) != result.data:
                 raise ValueError("calculation differs from replay")
-        description = describe_result(result, observation.provenance)
+        description = describe_result(result, observation.provenance, state)
         if observation.outcome is not None and observation.outcome != description.outcome:
             raise ValueError("inconsistent observation outcome")
         kind = result.data.get("kind")
@@ -265,6 +277,46 @@ def _retrieve(
                         f"Observed coverage for {symbol} includes {reading.session_count} recorded {session_type} "
                         f"from {first} to {last}. Trading-calendar completeness is unverified."
                     )
+        elif tool in WEB_TOOLS:
+            records = linked_web_records(result, state)
+            if tool is ToolName.WEB_SEARCH:
+                capture = search_capture(result)
+                if (capture.request.model_dump(mode="json") != args or len(records) > args["max_results"]
+                    or any(hit.query != args["query"] for hit, _, _ in records)):
+                    raise ValueError("web search does not match its request")
+                if capture.skipped or len(records) >= capture.request.max_results:
+                    assess.limitations.append("The result cap or unusable results limit search coverage.")
+            elif {item.source_id for _, item, _ in records} != set(args["source_ids"]) or len(records) != len(args["source_ids"]):
+                raise ValueError("web extraction does not match its registered IDs")
+            if any(hit.url not in {str(url) for url in urls} or (item and item.url != hit.url)
+                   for hit, item, _ in records):
+                raise ValueError("web records do not match their source references")
+            item.web_records = tuple(
+                (hit, extracted, assess_web_record(state.goal, hit, extracted, provider, gap=action.target_information_gap or ""))
+                for hit, extracted, provider in records
+            )
+            assess.web_sources = [record for _, _, record in item.web_records]
+            if tool is ToolName.WEB_SEARCH:
+                direct = sum(record.lead_role is WebLeadRole.DIRECT for record in assess.web_sources)
+                context = sum(record.lead_role is WebLeadRole.CONTEXT for record in assess.web_sources)
+                if direct:
+                    assess.research_summary = f"{direct} possible gap-specific source(s); contents require inspection."
+                else:
+                    assess.research_summary = (
+                        f"No gap-specific source; {context} contextual and {len(records) - context} low-value or excluded. "
+                        "The gap remains open."
+                    )
+            if any(record.relevant and record.as_of_eligible for record in assess.web_sources):
+                assess.relevance = Relevance.RELEVANT
+            assess.truncated = any(record.truncated for record in assess.web_sources)
+            assess.limitations.append(
+                "Search snippets identify sources. Bounded source text can substantiate attributed reporting."
+                " Provider dates may describe publication or an update. The event date and original page version may be unknown."
+            )
+            if state.goal.as_of_date:
+                assess.limitations.append("A date check excludes unknown and later sources. It does not verify an archived page version.")
+            if any(record.date_scope == "outside" for record in assess.web_sources):
+                assess.limitations.append("Some sources are dated outside the requested research interval.")
         elif tool is ToolName.NEWS:
             if kind != "news_search" or result.data.get("query") != args["query"]:
                 raise ValueError("news result differs from the action")
@@ -347,7 +399,8 @@ def _retrieve(
     except (ValueError, TypeError, KeyError):
         assess.completeness = Completeness.UNVALIDATED
         assess.limitations.append("The observation does not match the expected tool result, action, or sources.")
-        item.facts, item.movement, item.calculation = (), None, None
+        item.facts, item.movement, item.calculation, item.web_records = (), None, None, ()
+        assess.web_sources = []
     return item
 
 
@@ -366,11 +419,11 @@ def _event_in_scope(record: dict, state: ResearchState, terms: set[str]) -> bool
         return False
     published = record.get("publication_date")
     if published is None:
-        return state.goal.start_date is None and state.goal.end_date is None
+        return state.goal.start_date is None and state.goal.end_date is None and state.goal.as_of_date is None
     day = date.fromisoformat(published)
     return (state.goal.start_date is None or state.goal.start_date <= day) and (
         state.goal.end_date is None or day <= state.goal.end_date
-    )
+    ) and (state.goal.as_of_date is None or day <= state.goal.as_of_date)
 
 
 def _title_in_request(record: dict, args: dict) -> bool:
@@ -417,6 +470,11 @@ def _assess_evidence(
             for record in result.data["articles"]
         ):
             relevance = Relevance.UNKNOWN
+        if source.tool in WEB_TOOLS and not any(
+            record.url == str(item.source_url) and record.relevant and record.as_of_eligible
+            for record in source.web_sources
+        ):
+            relevance = Relevance.UNKNOWN
         if check.relevance is not Relevance.RELEVANT:
             check.relevance = relevance
     check.valid = True
@@ -438,6 +496,12 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
         item.observation_id: _retrieve(state, item, results[item.result_id], actions[item.action_id], terms)
         for item in state.observations
     }
+    web_groups = article_groups([record for retrieved in retrievals.values() for record in retrieved.web_records])
+    for retrieved in retrievals.values():
+        for record in retrieved.assessment.web_sources:
+            root, basis = web_groups[record.source_id]
+            if root != record.source_id:
+                record.duplicate_of, record.duplication_basis = root, basis
     seen_results: dict[tuple, str] = {}
     for oid, retrieved in retrievals.items():
         if not retrieved.facts:
@@ -456,6 +520,12 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
         check = _assess_evidence(item, retrievals, state, terms)
         if check.valid:
             key = (str(item.source_url), item.claim)
+            web_record = next((
+                record for oid in item.observation_ids for record in retrievals[oid].assessment.web_sources
+                if record.url == str(item.source_url)
+            ), None)
+            if web_record:
+                key = ("web", web_record.duplicate_of or web_record.source_id, web_record.stage)
             if item.source_url is None:
                 key = ("calculation", tuple(retrievals[oid].calculation for oid in item.observation_ids))
             # Scope is material for market results, even when the rendered values round alike.
@@ -469,6 +539,10 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
                 oid in scoped_observations and retrievals[oid].assessment.tool is ToolName.NEWS
                 for oid in item.observation_ids
             )
+            if web_record:
+                scoped_title = web_record.duplicate_of is None or (
+                    web_record.stage == "extraction" and item.claim.startswith(("Reported by ", "Attributed interpretation in "))
+                )
             if key not in distinct or (scoped_title and not distinct[key][1]):
                 distinct[key] = (item.evidence_id, scoped_title)
         checks.append(check)
@@ -500,11 +574,14 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
         kind = {
             ToolName.MARKET_DATA: ClaimKind.MARKET_RETURN, ToolName.NEWS: ClaimKind.EVENT_RECORD,
             ToolName.SEC_FILINGS: ClaimKind.FILING_RECORD, ToolName.CALCULATOR: ClaimKind.CALCULATION,
+            ToolName.WEB_SEARCH: ClaimKind.WEB_DISCOVERY, ToolName.WEB_EXTRACT: ClaimKind.WEB_DISCOVERY,
         }[source.tool]
+        if source.tool is ToolName.WEB_EXTRACT and item.claim.startswith(("Reported by ", "Attributed interpretation in ")):
+            kind = ClaimKind.WEB_REPORT
         support = SupportStatus.NOT_EVALUATED
         if disputed.intersection(item.observation_ids):
             support = SupportStatus.CONTRADICTED
-        elif check.relevance is Relevance.RELEVANT or kind is ClaimKind.CALCULATION:
+        elif kind is not ClaimKind.WEB_DISCOVERY and (check.relevance is Relevance.RELEVANT or kind is ClaimKind.CALCULATION):
             support = SupportStatus.SUPPORTED
         finding = ResearchFinding(
             finding_id=f"finding-{item.evidence_id}", statement=item.claim, kind=kind,
@@ -541,7 +618,7 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
             finding_id="causal-conclusion", kind=ClaimKind.CAUSAL_CONCLUSION,
             statement="A causal explanation for the movement is unverified.", support_status=SupportStatus.UNSUPPORTED,
         ))
-    usable_ids = {check.evidence_id for check in checks if check.valid}
+    usable_ids = {check.evidence_id for check in usable}
     findings.extend(ResearchFinding(
         finding_id=hypothesis.hypothesis_id, kind=ClaimKind.HYPOTHESIS, statement=hypothesis.statement,
         support_status=SupportStatus.NOT_EVALUATED,
@@ -549,17 +626,21 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
         limitations=["Planner hypothesis and proposed evidence links require causal review."],
     ) for hypothesis in state.hypotheses)
     supported = [item for item in findings if item.support_status is SupportStatus.SUPPORTED]
+    leads = [item for item in findings if item.kind is ClaimKind.WEB_DISCOVERY]
     status, disposition, needs = _outcome(
         state, available_tools, scoped, contradictions, premise.conditional_valid is False, causal, supported,
-        scoped_observations,
+        scoped_observations, retrievals,
     )
+    if leads and status is QualityStatus.INSUFFICIENT:
+        status = QualityStatus.PARTIAL
     rejected = sum(not check.valid for check in checks)
     reasons = list(dict.fromkeys(needs or ["The scoped factual finding is backed by validated source records."]))
     if rejected:
         reasons.append(f"{rejected} evidence record(s) were excluded from support after validation.")
     return QualityAssessment(
         status=status, goal_satisfied=status is QualityStatus.SUFFICIENT, recommended_disposition=disposition,
-        supported_findings=supported, unverified_claims=[item for item in findings if item not in supported],
+        supported_findings=supported, research_leads=leads,
+        unverified_claims=[item for item in findings if item not in supported and item not in leads],
         evidence_checks=checks, sources=[item.assessment for item in retrievals.values()],
         contradictions=contradictions, gaps=needs, remaining_needs=needs, reasons=reasons,
         premise_contradicted=premise.conditional_valid is False, premise=premise,
@@ -601,13 +682,15 @@ def _recovery_tools(
     if causal:
         # Title metadata can add contemporaneous events. A duplicate replan should target
         # a source that can add substantive evidence once there is a scoped reading.
-        candidates = {ToolName.SEC_FILINGS} if readings else {ToolName.MARKET_DATA}
+        candidates = {ToolName.SEC_FILINGS, ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT} if readings else {ToolName.MARKET_DATA}
     elif goal.research_type is ResearchType.PRICE_COMPARISON:
         candidates = {ToolName.MARKET_DATA}
     elif goal.research_type is ResearchType.REGULATORY:
-        candidates = set() if _EXHAUSTIVE.search(goal.query) or _RELEASE_CONTENT.search(goal.query) else {ToolName.NEWS}
+        candidates = {ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT}
+        if not (_EXHAUSTIVE.search(goal.query) or _RELEASE_CONTENT.search(goal.query)):
+            candidates.add(ToolName.NEWS)
     elif goal.research_type is ResearchType.FILINGS:
-        candidates = {ToolName.SEC_FILINGS}
+        candidates = {ToolName.SEC_FILINGS, ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT}
     else:
         candidates = set(tools) - {ToolName.CALCULATOR}
     return tuple(tool for tool in tools if tool in candidates)
@@ -618,6 +701,7 @@ def _outcome(
     contradictions: list[EvidenceConflict], premise_contradicted: bool, causal: bool,
     supported: list[ResearchFinding],
     scoped_observations: set[str],
+    retrievals: dict[str, _Retrieved],
 ) -> tuple[QualityStatus, Disposition, list[str]]:
     goal = state.goal
     query = goal.query
@@ -630,7 +714,7 @@ def _outcome(
     if _PRIVATE.search(query):
         return QualityStatus.UNSUPPORTED, Disposition.STOP_UNRESOLVED, ["Private communications require an authorized source or supplied record."]
 
-    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", query)
+    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", without_as_of(query))
     dates_match = not dates or (
         len(dates) == 2 and goal.start_date and goal.end_date
         and dates == [goal.start_date.isoformat(), goal.end_date.isoformat()]
@@ -646,7 +730,7 @@ def _outcome(
     if causal:
         needs = [] if readings else ["Verify the movement for the requested symbol and period."]
         needs.append("Establish a causal link and assess competing explanations.")
-        preferred = {ToolName.NEWS, ToolName.SEC_FILINGS} if readings else {ToolName.MARKET_DATA}
+        preferred = {ToolName.NEWS, ToolName.SEC_FILINGS, ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT} if readings else {ToolName.MARKET_DATA}
     elif goal.research_type is ResearchType.PRICE_COMPARISON:
         preferred = {ToolName.MARKET_DATA}
         comparative = bool(_COMPARATIVE.search(query))
@@ -671,7 +755,7 @@ def _outcome(
         if endpoint_only and (needs_price_path or not endpoint_request):
             needs.append("Verify intervening trading sessions before drawing conclusions about the price path.")
     elif goal.research_type is ResearchType.REGULATORY:
-        preferred = {ToolName.NEWS}
+        preferred = {ToolName.NEWS, ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT}
         if (dates_match and simple_request and any(item.kind is ClaimKind.EVENT_RECORD for item in scoped_findings)
             and _title_lookup(goal)):
             return QualityStatus.SUFFICIENT, Disposition.COMPLETE, []
@@ -682,7 +766,7 @@ def _outcome(
         else:
             needs = ["Verify the requested entity, dates and title filters. Search coverage is limited to inspected results."]
     elif goal.research_type is ResearchType.FILINGS:
-        preferred = {ToolName.SEC_FILINGS}
+        preferred = {ToolName.SEC_FILINGS, ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT}
         requested_forms = {form.upper() for form in _FORM.findall(query)}
         reported_forms = {
             form.upper()
@@ -696,9 +780,47 @@ def _outcome(
             return QualityStatus.SUFFICIENT, Disposition.COMPLETE, []
         needs = ["Verify the requested disclosure from the relevant filing section with adequate coverage."]
     else:
+        if dates_match and simple_request and _verified_announcement_lookup(state, supported, retrievals):
+            return QualityStatus.SUFFICIENT, Disposition.COMPLETE, []
         preferred = set(tools or ())
         needs = ["Determine whether an approved source can verify the requested information."]
     if tools is not None and not preferred.intersection(tools):
         needs.append("Available tools do not cover the remaining research need.")
         return (QualityStatus.PARTIAL if supported else QualityStatus.INSUFFICIENT), Disposition.STOP_UNRESOLVED, needs
     return (QualityStatus.PARTIAL if supported else QualityStatus.INSUFFICIENT), Disposition.CONTINUE, needs
+
+
+def _verified_announcement_lookup(
+    state: ResearchState, findings: list[ResearchFinding], retrievals: dict[str, _Retrieved],
+) -> bool:
+    goal = state.goal
+    query = without_as_of(goal.query)
+    if (
+        not goal.company or not goal.start_date or not goal.end_date or _EXHAUSTIVE.search(query)
+        or not re.match(r"^\s*(?:find|locate|show(?: me)?|identify)\b", query, re.I)
+        or not re.search(r"\b(?:announcement|press release)\b", query, re.I)
+        or re.search(r"\b(?:why|how|summarize|explain|analyze|compare)\b", query, re.I)
+        or re.search(
+            r"\b(?:announcement|press release)\b.*\b(?:and|or)\s+(?:also\s+)?"
+            r"(?:broader|other|related|additional|further)\b", query, re.I,
+        )
+    ):
+        return False
+    topic = set(re.findall(r"[a-z]{3,}", query.casefold())) - (
+        set(re.findall(r"\w+", goal.company.casefold())) |
+        {"find", "locate", "show", "identify", "the", "for", "from", "during", "between",
+         "company", "official", "public", "announcement", "press", "release"}
+    )
+    for finding in findings:
+        if finding.kind is not ClaimKind.WEB_REPORT or not finding.statement.startswith("Reported by "):
+            continue
+        record = next((
+            record for oid in finding.observation_ids for record in retrievals[oid].assessment.web_sources
+            if record.source_class in PRIMARY_CLASSES and record.as_of_eligible and record.date_scope == "inside"
+            and record.publisher and _mentions(record.publisher, {goal.company})
+            and _mentions(record.title, {goal.company})
+            and any(fact.url == record.url and fact.claim == finding.statement for fact in retrievals[oid].facts)
+        ), None)
+        if record is not None and len(topic & set(re.findall(r"[a-z]{3,}", record.title.casefold()))) >= 2:
+            return True
+    return False

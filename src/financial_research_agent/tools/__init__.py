@@ -8,3 +8,5 @@ class ToolName(StrEnum):
     CALCULATOR = "calculator"
     SEC_FILINGS = "sec_filings"
     NEWS = "news"
+    WEB_SEARCH = "web_search"
+    WEB_EXTRACT = "web_extract"

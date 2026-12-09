@@ -18,6 +18,7 @@ from financial_research_agent.agent.report_metrics import (
     CalculationMetric, MarketMetric, ReportMetric, market_metric, matched_calculation_source,
 )
 from financial_research_agent.agent.runner import ResearchRun, StopReason
+from financial_research_agent.agent.web_evidence import WebSourceAssessment
 from financial_research_agent.models import (
     Evidence, HypothesisStatus, ObservationProvenance, ResearchModel, ResearchStatus, ResearchType, utc_now,
 )
@@ -55,10 +56,14 @@ class ReportHypothesis(ResearchModel):
     statement: str
     depends_on_contradicted_premise: bool
     evidence_needed: list[str]
+    support_to_seek: str | None = None
+    counterevidence_to_seek: str | None = None
     planner_status: HypothesisStatus
     support_status: Literal[SupportStatus.NOT_EVALUATED] = SupportStatus.NOT_EVALUATED
     supporting_observation_ids: list[str]
     contradicting_observation_ids: list[str]
+    supporting_web_citations: list[int] = Field(default_factory=list)
+    contradicting_web_citations: list[int] = Field(default_factory=list)
 
 
 class ReportCoverage(SourceAssessment):
@@ -99,6 +104,7 @@ class ResearchReport(ResearchModel):
     benchmark: str | None = None
     start_date: date | None = None
     end_date: date | None = None
+    as_of_date: date | None = None
     executive_summary: str
     executive_finding_id: str | None = None
     stop_reason: StopReason
@@ -107,6 +113,7 @@ class ResearchReport(ResearchModel):
     research_status: ResearchStatus
     goal_satisfied: bool
     supported_findings: list[ReportFinding]
+    research_leads: list[ReportFinding] = Field(default_factory=list)
     disputed_findings: list[ReportFinding]
     hypotheses: list[ReportHypothesis]
     open_questions: list[str]
@@ -119,11 +126,18 @@ class ResearchReport(ResearchModel):
     @model_validator(mode="after")
     def check_report_references(self) -> Self:
         citations = {item.number: item for item in self.citations}
-        findings = {item.finding_id: item for item in [*self.supported_findings, *self.disputed_findings]}
-        if len(citations) != len(self.citations) or len(findings) != len(self.supported_findings) + len(self.disputed_findings):
+        all_findings = [*self.supported_findings, *self.disputed_findings, *self.research_leads]
+        findings = {item.finding_id: item for item in all_findings}
+        if len(citations) != len(self.citations) or len(findings) != len(all_findings):
             raise ValueError("report identifiers must be unique")
+        if any(item.kind is not ClaimKind.WEB_DISCOVERY or item.support_status is not SupportStatus.NOT_EVALUATED
+               for item in self.research_leads):
+            raise ValueError("research leads must describe unassessed discoveries")
         if len({item.hypothesis_id for item in self.hypotheses}) != len(self.hypotheses):
             raise ValueError("report hypotheses must be unique")
+        if any(set(item.supporting_web_citations + item.contradicting_web_citations) - citations.keys()
+               for item in self.hypotheses):
+            raise ValueError("hypothesis references an unknown web citation")
         if self.start_date and self.end_date and self.start_date > self.end_date:
             raise ValueError("report period is reversed")
         if self.goal_satisfied and (
@@ -182,6 +196,7 @@ _BUDGET_DETAILS = {
     "The LLM request limit was reached.",
     "The elapsed-time limit was reached.",
     "The elapsed-time limit was reached during a tool call.",
+    "The web credit limit was reached.",
 }
 _CREDENTIAL_FIELDS = {
     "apikey", "accesstoken", "authtoken", "authorization", "clientsecret",
@@ -192,6 +207,8 @@ _TOOL_LABELS = {
     ToolName.NEWS: "DOJ title search",
     ToolName.SEC_FILINGS: "SEC filings",
     ToolName.CALCULATOR: "Calculator",
+    ToolName.WEB_SEARCH: "Financial web search",
+    ToolName.WEB_EXTRACT: "Web source extraction",
 }
 
 
@@ -242,6 +259,7 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
     observations = {item.observation_id: item for item in state.observations}
     results = {item.result_id: item for item in state.tool_results}
     valid = {check.evidence_id for check in quality.evidence_checks if check.valid}
+    distinct = {check.evidence_id for check in quality.evidence_checks if check.valid and not check.duplicate_of}
     evidence = {item.evidence_id: item for item in state.evidence if item.evidence_id in valid}
     disputed_ids = {oid for conflict in quality.contradictions for oid in conflict.observation_ids}
     market_inputs = {
@@ -323,6 +341,7 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
     supported = [project(finding) for finding in quality.supported_findings]
     disputed = [project(finding) for finding in quality.unverified_claims
                 if finding.support_status is SupportStatus.CONTRADICTED]
+    leads = [project(finding) for finding in quality.research_leads]
     executive_finding = None
     if state.goal.research_type in {ResearchType.PRICE_COMPARISON, ResearchType.CAUSAL_PRICE_MOVE}:
         executive_finding = next((finding for finding in supported if finding.kind is ClaimKind.MARKET_RETURN), None)
@@ -338,6 +357,10 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
         stop_explanation = "The recorded prices support the requested endpoint return."
     elif run.stop_reason is StopReason.BUDGET_EXHAUSTED and run.stop_detail in _BUDGET_DETAILS:
         stop_explanation = run.stop_detail
+    elif run.stop_reason is StopReason.INSUFFICIENT_EVIDENCE and executive_finding and any(
+        issue.code == "hypothesis_generation_failed" for issue in run.issues
+    ):
+        stop_explanation = "The price findings were preserved. The model could not generate usable causal hypotheses."
     questions = [*quality.remaining_needs]
     if quality.premise_contradicted:
         questions = ["Should research follow the observed movement or use a different period or premise?"]
@@ -349,11 +372,22 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
     if run.quality and unavailable in run.quality.remaining_needs and questions:
         questions.append(unavailable)
     hypotheses = []
+
+    def web_citations(ids: list[str]) -> list[int]:
+        return list(dict.fromkeys(
+            number for eid in ids if eid in distinct for oid in evidence[eid].observation_ids
+            if results[observations[oid].result_id].tool_name == ToolName.WEB_EXTRACT
+            and evidence[eid].claim.startswith(("Reported by ", "Attributed interpretation in "))
+            for number in cite(evidence[eid], oid)
+        ))
+
     for item in state.hypotheses:
         inapplicable = quality.premise_contradicted and item.depends_on_price_premise
         hypotheses.append(ReportHypothesis(
             hypothesis_id=item.hypothesis_id, statement=item.statement,
             depends_on_contradicted_premise=inapplicable, evidence_needed=[] if inapplicable else item.research_gaps,
+            support_to_seek=None if inapplicable else item.support_to_seek,
+            counterevidence_to_seek=None if inapplicable else item.counterevidence_to_seek,
             planner_status=item.status,
             supporting_observation_ids=list(dict.fromkeys(
                 oid for eid in item.supporting_evidence_ids if eid in evidence for oid in evidence[eid].observation_ids
@@ -361,17 +395,20 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
             contradicting_observation_ids=list(dict.fromkeys(
                 oid for eid in item.contradicting_evidence_ids if eid in evidence for oid in evidence[eid].observation_ids
             )),
+            supporting_web_citations=web_citations(item.supporting_evidence_ids),
+            contradicting_web_citations=web_citations(item.contradicting_evidence_ids),
         ))
     return ResearchReport(
         report_id=uuid5(NAMESPACE_URL, f"alphascope:{state.started_at.isoformat()}:{state.goal.query}"),
         generated_at=utc_now(),
         question=state.goal.query, ticker=state.goal.ticker, company=state.goal.company,
         benchmark=state.goal.benchmark, start_date=state.goal.start_date, end_date=state.goal.end_date,
+        as_of_date=state.goal.as_of_date,
         executive_summary=_summary(run, quality, completed, executive_finding),
         executive_finding_id=executive_finding.finding_id if executive_finding else None,
         stop_reason=run.stop_reason, stop_explanation=stop_explanation, quality_status=quality.status,
         research_status=state.status,
-        goal_satisfied=completed, supported_findings=supported, disputed_findings=disputed,
+        goal_satisfied=completed, supported_findings=supported, disputed_findings=disputed, research_leads=leads,
         hypotheses=hypotheses,
         open_questions=list(dict.fromkeys(questions)),
         coverage=[ReportCoverage(
@@ -426,7 +463,11 @@ def _markdown_text(text: str) -> str:
 
 
 def _public_citation_url(citation: ReportCitation) -> HttpUrl | None:
-    url = _citation_url(citation.url)
+    return _public_report_url(citation.url)
+
+
+def _public_report_url(candidate: HttpUrl | None) -> HttpUrl | None:
+    url = _citation_url(candidate)
     if url is None:
         return None
     host = (url.host or "").lower().rstrip(".")
@@ -442,9 +483,24 @@ def _source_link(url: HttpUrl | None, label: str) -> str:
     return f"[{label}](<{url}>)" if url else f"\\[{label}\\]"
 
 
+def _price_source(provider: str | None, feed: str | None) -> str:
+    name = {"alpaca": "Alpaca", "yahoo": "Yahoo Finance", "yahoo_finance": "Yahoo Finance"}.get(provider, provider or "Unspecified")
+    return f"{name} {feed.upper()}" if feed else name
+
+
+def _adjustment_label(adjustment: str | None, provider: str | None) -> str:
+    if provider == "alpaca":
+        if adjustment == "all" or (adjustment and "split_dividend_spin_off" in adjustment):
+            return "Adjusted for splits, dividends, and spin-offs"
+        if adjustment == "raw" or (adjustment and "unadjusted" in adjustment):
+            return "Unadjusted prices"
+    return (adjustment or "Not specified").replace("_", " ")
+
+
 def render_report_markdown(report: ResearchReport) -> str:
     """Render a report without model calls or raw tool output."""
     source_urls = {citation.number: _public_citation_url(citation) for citation in report.citations}
+    market_metrics = {item.finding_id: item for item in report.metrics if isinstance(item, MarketMetric)}
     lines = ["# AlphaScope research report", "", f"**Question** {_markdown_text(report.question)}"]
     entities = [value for value in (report.company, report.ticker) if value]
     period = " to ".join(day.isoformat() for day in (report.start_date, report.end_date) if day)
@@ -457,6 +513,8 @@ def render_report_markdown(report: ResearchReport) -> str:
         lines.extend(["", f"**Scope** {_markdown_text(', '.join(value for value in scope if value))}"])
     if period:
         lines.extend(["", f"**Requested interval** {_markdown_text(period)}"])
+    if report.as_of_date:
+        lines.extend(["", f"**As-of cutoff** {report.as_of_date} (inclusive UTC date)"])
     lines.extend(["", f"**Evidence quality** {report.quality_status.value.capitalize()}"])
     lines.extend(["", "## Executive summary"])
 
@@ -467,6 +525,15 @@ def render_report_markdown(report: ResearchReport) -> str:
         provenance = ", ".join(item.value.replace("_", " ") for item in finding.provenance)
         verification = "independently verified" if finding.independently_verified else "independent verification unavailable"
         statement = finding.statement
+        metric = market_metrics.get(finding.finding_id)
+        if metric and metric.provider == "alpaca":
+            statement = f"{metric.stock.ticker} returned {metric.stock.return_pct:+.2f}%"
+            if metric.benchmark and metric.relative_performance_percentage_points is not None:
+                statement += (
+                    f" versus {metric.benchmark.ticker} at {metric.benchmark.return_pct:+.2f}% "
+                    f"({metric.relative_performance_percentage_points:+.2f} percentage points relative)"
+                )
+            statement += f" from {metric.effective_start_date} to {metric.effective_end_date}."
         if finding.kind is ClaimKind.CALCULATION:
             statement = statement.replace("percentage_points", "percentage points").replace("annualized_percent", "% annualized")
         return f"**{label}** {_markdown_text(statement)} {links} ({provenance}, {verification})"
@@ -485,8 +552,12 @@ def render_report_markdown(report: ResearchReport) -> str:
         lines.extend(["", f"## {heading}", ""])
         lines.extend(f"- {finding_description(finding)}" for finding in findings)
 
-    findings_section("Supported findings", [finding for finding in report.supported_findings if finding != executive_finding])
+    findings_section("Supported findings", [finding for finding in report.supported_findings
+                                            if finding != executive_finding and finding.kind is not ClaimKind.WEB_DISCOVERY])
     findings_section("Disputed measurements", report.disputed_findings)
+    findings_section("Research leads", report.research_leads + [
+        finding for finding in report.supported_findings if finding.kind is ClaimKind.WEB_DISCOVERY
+    ])
     benchmarks = [metric for metric in report.metrics if isinstance(metric, MarketMetric) and metric.benchmark]
     if benchmarks:
         lines.extend(["", "## Benchmark metrics", ""])
@@ -504,21 +575,35 @@ def render_report_markdown(report: ResearchReport) -> str:
                 )
     for metric in report.metrics:
         if isinstance(metric, MarketMetric) and metric.provider:
-            lines.append(f"- Price provider: {_markdown_text(metric.provider)}; feed: {_markdown_text(metric.feed or 'not specified')}; "
-                         f"adjustment: {_markdown_text(metric.adjustment or 'not specified')}.")
+            sources = [_price_source(metric.provider, metric.feed)]
             if metric.benchmark_provider:
-                lines.append(f"- Benchmark provider: {_markdown_text(metric.benchmark_provider)}; feed: {_markdown_text(metric.benchmark_feed or 'not specified')}.")
+                sources.append(_price_source(metric.benchmark_provider, metric.benchmark_feed))
+            labels = _markdown_text(", ".join(dict.fromkeys(sources)))
+            adjustment = _markdown_text(_adjustment_label(metric.adjustment, metric.provider))
+            lines.append(f"- Price data from {labels}. {adjustment}.")
             for warning in metric.coverage_warnings:
                 lines.append(f"- {_markdown_text(warning)}")
     if report.hypotheses:
         lines.extend(["", "## Hypotheses", "", "These proposed explanations remain unverified.", ""])
         for hypothesis in report.hypotheses:
             qualifier = " (depends on the contradicted price premise)" if hypothesis.depends_on_contradicted_premise else ""
-            lines.append(f"- {_markdown_text(hypothesis.statement)}{qualifier}")
+            text = _markdown_text(hypothesis.statement)
+            if not re.search(r"\b(?:if|could|might|may|would)\b", hypothesis.statement, re.I):
+                text = f"Possibility to test — {text}"
+            lines.append(f"- {text}{qualifier}")
             if hypothesis.planner_status is not HypothesisStatus.UNVERIFIED:
                 lines.append(f"  - Planner assessment {hypothesis.planner_status.value}.")
             if hypothesis.evidence_needed:
                 lines.append(f"  - Evidence to check — {_markdown_text(', '.join(hypothesis.evidence_needed))}")
+            for label, test in (("Would support", hypothesis.support_to_seek),
+                                ("Would weaken", hypothesis.counterevidence_to_seek)):
+                if test:
+                    lines.append(f"  - {label} — {_markdown_text(test)}")
+            for label, numbers in (("Consistent reporting", hypothesis.supporting_web_citations),
+                                   ("Contrary reporting", hypothesis.contradicting_web_citations)):
+                if numbers:
+                    links = " ".join(_source_link(source_urls[n], str(n)) for n in numbers)
+                    lines.append(f"  - {label} {links}")
     if report.open_questions:
         lines.extend(["", "## Open questions", ""])
         lines.extend(f"- {_markdown_text(question)}" for question in report.open_questions)
@@ -534,9 +619,42 @@ def render_report_markdown(report: ResearchReport) -> str:
             detail = f" ({item.truncation_reason})" if item.truncation_reason else ""
             coverage.append(f"{tool} result was {status}{detail}.")
         coverage.extend(item.limitations)
+        if item.research_summary:
+            coverage.append(item.research_summary)
+    if any(metric.provider == "alpaca" for metric in market_metrics.values()):
+        coverage.append("Alpaca request citations omit credentials. Opening a request may require authentication.")
     if coverage:
         lines.extend(["", "## Source coverage", ""])
         lines.extend(f"- {_markdown_text(item)}" for item in dict.fromkeys(coverage))
+    web_records: dict[tuple[str, str], WebSourceAssessment] = {}
+    for item in report.coverage:
+        for record in item.web_sources:
+            web_records.setdefault((record.source_id, record.stage), record)
+    if web_records:
+        lines.extend(["", "## Web sources", ""])
+        for record in web_records.values():
+            label = _markdown_text(record.title)
+            url = _public_report_url(HttpUrl(record.url))
+            link = _source_link(url, label) if url else label
+            source = _markdown_text(record.publisher or record.domain)
+            day = record.publication.day if record.publication else None
+            date_label = f"provider date {day}" if day else "publication date unknown"
+            if record.publication:
+                date_label += f" ({record.publication.precision} precision)"
+            if record.updated:
+                date_label += f", reported update {record.updated.day}"
+            flags = [f"{record.stage} via {record.provider}", record.content_status.replace("_", " "),
+                     record.source_class.value.replace("_", " "), record.lead_role.value.replace("_", " "),
+                     date_label, f"retrieved {record.retrieved_at.date()}"]
+            if record.date_scope == "outside":
+                flags.append("outside the requested interval")
+            if not record.as_of_eligible:
+                flags.append("excluded from as-of evidence")
+            if record.truncated:
+                flags.append("locally truncated")
+            if record.duplicate_of:
+                flags.append(record.duplication_basis or "duplicate source")
+            lines.append(f"- {link} · {source} · {_markdown_text(', '.join(flags))}")
     outcome = report.stop_reason.value.replace("_", " ").capitalize()
     if report.stop_reason is StopReason.GOAL_SATISFIED and not report.goal_satisfied:
         outcome = "Completion unverified"

@@ -50,25 +50,34 @@ class OllamaProvider:
         """Check the caller's budget before every HTTP attempt, including retries."""
         if not prompt.strip():
             raise ValueError("prompt must not be empty")
+        output_limit = self.settings.num_predict
+        retries = self.settings.max_retries
+        requested_limit = getattr(schema, "output_token_budget", None)
+        if isinstance(requested_limit, int) and requested_limit > 0:
+            # Reserve most of the existing context for the prompt, schema, and
+            # chat template. The caller owns the single structured correction.
+            output_limit = min(max(output_limit, requested_limit), self.settings.num_ctx // 4)
+            retries = 0
+        schema_json = schema.model_json_schema()
         payload = {
             "model": self.settings.model,
             "messages": [
                 {"role": "system", "content": "Return a single JSON object matching this output schema:\n"
-                 + json.dumps(schema.model_json_schema())},
+                 + json.dumps(schema_json)},
                 {"role": "user", "content": prompt},
             ],
-            "format": schema.model_json_schema(),
+            "format": schema_json,
             "stream": False,
             "think": self.settings.thinking,
             "options": {
                 "temperature": self.settings.temperature,
                 "num_ctx": self.settings.num_ctx,
-                "num_predict": self.settings.num_predict,
+                "num_predict": output_limit,
             },
         }
         overall_start = time.perf_counter()
         durations = []
-        for attempt in range(1, self.settings.max_retries + 2):
+        for attempt in range(1, retries + 2):
             timeout = min(self.settings.timeout_seconds, before_attempt())
             start = time.perf_counter()
             data: dict[str, Any] = {}
@@ -117,6 +126,9 @@ class OllamaProvider:
                 message = "Ollama request failed"
 
             output_tokens = _count(data, "eval_count")
+            raw_reason = data.get("done_reason")
+            termination_reason = (raw_reason if raw_reason in ("stop", "length", "load", "unload")
+                                  else "other" if raw_reason is not None else None)
             duration_ns = _count(data, "eval_duration")
             generation_seconds = duration_ns / 1e9 if duration_ns is not None else None
             durations.append(time.perf_counter() - start)
@@ -127,6 +139,9 @@ class OllamaProvider:
                 attempts=attempt,
                 input_tokens=_count(data, "prompt_eval_count"),
                 output_tokens=output_tokens,
+                output_token_limit=output_limit,
+                termination_reason=termination_reason,
+                schema_name=schema.__name__,
                 generation_duration_seconds=generation_seconds,
                 tokens_per_second=(output_tokens / generation_seconds
                                    if output_tokens is not None and generation_seconds else None),
@@ -138,7 +153,7 @@ class OllamaProvider:
             logger.info("llm_request %s", performance.model_dump_json())
             if category is None and decision is not None:
                 return StructuredLLMResult[schema](decision=decision, performance=performance)
-            if not retryable or attempt > self.settings.max_retries:
+            if not retryable or attempt > retries:
                 proposal = None
                 if category is LLMErrorCategory.SCHEMA_VALIDATION:
                     proposal = ProposalMetadata.from_payload(json.loads(data["message"]["content"]))

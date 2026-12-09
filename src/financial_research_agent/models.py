@@ -109,6 +109,8 @@ class ResearchGoal(ResearchModel):
     ticker: NonEmptyStr | None = None
     start_date: date | None = None
     end_date: date | None = None
+    as_of_date: date | None = None
+    allow_retrospective_web: bool = False
     assumptions: list[NonEmptyStr] = Field(default_factory=list)
     unresolved_details: list[NonEmptyStr] = Field(default_factory=list)
     research_type: ResearchType = ResearchType.OTHER
@@ -221,6 +223,9 @@ class Hypothesis(ResearchModel):
     supporting_evidence_ids: list[NonEmptyStr] = Field(default_factory=list)
     contradicting_evidence_ids: list[NonEmptyStr] = Field(default_factory=list)
     research_gaps: list[NonEmptyStr] = Field(default_factory=list)
+    support_to_seek: NonEmptyStr | None = None
+    counterevidence_to_seek: NonEmptyStr | None = None
+    search_focus: NonEmptyStr | None = None
     last_updated: datetime = Field(default_factory=utc_now)
     assessment_observation_ids: list[NonEmptyStr] = Field(default_factory=list)
     assessment_reason: NonEmptyStr | None = None

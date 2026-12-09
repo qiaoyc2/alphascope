@@ -11,12 +11,12 @@ from uuid import uuid4
 from pydantic import Field, ValidationError
 
 from financial_research_agent.agent.budget import (
-    BudgetedLLM, DeadlineExceeded, LLMRequestBudgetExceeded, ResearchLimits, RunBudget,
+    BudgetedLLM, DeadlineExceeded, LLMRequestBudgetExceeded, ResearchLimits, RunBudget, WebUsage,
 )
 from financial_research_agent.agent.dispatch import ActionRejected, ToolRegistry
 from financial_research_agent.agent.goal import interpret_goal
 from financial_research_agent.agent.hypotheses import (
-    HypothesisProposalError, HypothesisUpdate, apply_hypothesis_update, initialize_research,
+    HypothesisProposalError, HypothesisUpdate, apply_hypothesis_update, seed_hypotheses,
 )
 from financial_research_agent.agent.observe import observe_result
 from financial_research_agent.agent.planning import (
@@ -24,7 +24,7 @@ from financial_research_agent.agent.planning import (
 )
 from financial_research_agent.agent.premise import PremiseAssessment
 from financial_research_agent.agent.quality import (
-    Completeness, Disposition, QualityAssessment, QualityStatus, evaluate_quality,
+    ClaimKind, Completeness, Disposition, QualityAssessment, QualityStatus, evaluate_quality,
 )
 from financial_research_agent.agent.state import add_research_gap, finish_research
 from financial_research_agent.llm_decision import RecommendedAction
@@ -35,6 +35,7 @@ from financial_research_agent.models import (
 from financial_research_agent.providers.llm import (
     LLMError, LLMErrorCategory, LLMPerformance, LLMProvider, ProposalMetadata,
 )
+from financial_research_agent.providers.web_search import WEB_TOOLS, WebErrorCode
 from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.planning import action_fingerprint
 
@@ -102,6 +103,7 @@ class RunStatistics(ResearchModel):
     input_tokens_reported: int
     output_tokens_reported: int
     llm_performance: list[LLMPerformance]
+    web_usage: WebUsage = Field(default_factory=WebUsage)
 
 
 class ResearchRun(ResearchModel):
@@ -213,6 +215,7 @@ def _make_result(
             elapsed_seconds=budget.elapsed, input_tokens_reported=sum(p.input_tokens or 0 for p in performance),
             output_tokens_reported=sum(p.output_tokens or 0 for p in performance),
             llm_performance=performance,
+            web_usage=budget.web_usage,
         ),
     )
 
@@ -224,6 +227,7 @@ class ResearchRunner:
 
     def run(
         self, question: str, limits: ResearchLimits | None = None, *, today: date | None = None,
+        as_of_date: date | None = None, allow_retrospective_web: bool = False,
     ) -> ResearchRun:
         if not question.strip() or len(question) > 2000:
             raise ValueError("research question must contain 1–2000 characters")
@@ -232,13 +236,19 @@ class ResearchRunner:
         llm = BudgetedLLM(self.provider, budget)
         progress = _Progress(ResearchState(goal=ResearchGoal(query=question, objective=question)))
         try:
-            goal, _ = interpret_goal(question, llm, clock=lambda: today or date.today())
+            goal, _ = interpret_goal(question, llm, clock=lambda: today or date.today(),
+                                     as_of_date=as_of_date, allow_retrospective_web=allow_retrospective_web)
             progress.state = ResearchState(goal=goal, research_gaps=goal.unresolved_details)
-            quality = evaluate_quality(progress.state, available_tools=self.tools.enabled)
+            quality = evaluate_quality(progress.state, available_tools=self.tools.available(progress.state, budget))
             stop = self._evidence_stop(progress, quality, budget)
             if stop is None:
-                progress.state, _ = initialize_research(goal, llm)
-                stop = self._loop(progress, budget, llm, quality)
+                after_prices = (
+                    goal.research_type is ResearchType.CAUSAL_PRICE_MOVE and bool(goal.ticker and goal.benchmark
+                                                                                 and goal.start_date and goal.end_date)
+                )
+                if not after_prices:
+                    self._seed(progress, llm)
+                stop = self._loop(progress, budget, llm, quality, seed_after_prices=after_prices)
         except DeadlineExceeded:
             stop = (StopReason.BUDGET_EXHAUSTED, "The elapsed-time limit was reached.")
         except LLMRequestBudgetExceeded:
@@ -248,16 +258,23 @@ class ResearchRunner:
         except LLMError as exc:
             progress.flag(f"llm_{exc.category}", "Structured model generation failed.")
             stop = (StopReason.LLM_FAILURE, "The language model did not return a usable response.")
-        except HypothesisProposalError as exc:
-            progress.flag("invalid_initial_hypotheses", str(exc))
-            stop = (StopReason.LLM_FAILURE, "The language model did not propose distinct initial hypotheses.")
         except (ValidationError, PlanValidationError):
             progress.flag("state_validation", "Research state failed validation.")
             stop = (StopReason.EXECUTION_ERROR, "The last valid research state was preserved.")
-        return _make_result(progress, budget, llm, stop, self.tools.enabled)
+        return _make_result(progress, budget, llm, stop, self.tools.available(progress.state, budget))
+
+    def _seed(self, progress: _Progress, llm: BudgetedLLM) -> bool:
+        try:
+            progress.state, _ = seed_hypotheses(progress.state, llm)
+        except (HypothesisProposalError, LLMError) as exc:
+            category = exc.category if isinstance(exc, LLMError) else "non_distinct_hypotheses"
+            progress.flag("hypothesis_generation_failed", f"Causal hypothesis generation failed ({category}).")
+            return False
+        return True
 
     def _loop(
         self, progress: _Progress, budget: RunBudget, llm: BudgetedLLM, quality: QualityAssessment,
+        *, seed_after_prices: bool = False,
     ) -> tuple[StopReason, str]:
         planner = ResearchPlanner(llm)
         limits = budget.limits
@@ -265,10 +282,19 @@ class ResearchRunner:
             remaining = budget.remaining_time()
             if budget.llm_requests >= limits.max_llm_requests:
                 raise LLMRequestBudgetExceeded
+            if seed_after_prices and quality.premise.observation_ids and any(
+                item.kind is ClaimKind.MARKET_RETURN for item in quality.supported_findings
+            ):
+                if not self._seed(progress, llm):
+                    return StopReason.INSUFFICIENT_EVIDENCE, "Market evidence was retained after causal hypothesis generation failed."
+                seed_after_prices = False
+                remaining = budget.remaining_time()
+                if budget.llm_requests >= limits.max_llm_requests:
+                    raise LLMRequestBudgetExceeded
             step = RunStep(number=number)
             progress.steps.append(step)
             context = PlanningContext(
-                available_tools=list(self.tools.enabled),
+                available_tools=list(self.tools.available(progress.state, budget)),
                 steps_remaining=limits.max_steps - number,
                 tool_calls_remaining=limits.max_tool_calls - progress.state.tool_call_count,
                 llm_requests_remaining=max(0, limits.max_llm_requests - budget.llm_requests - 1),
@@ -280,7 +306,7 @@ class ResearchRunner:
             try:
                 terminal = self._plan_step(progress, step, planner, context, budget, quality)
                 if terminal is None and step.observation_id is not None:
-                    quality = evaluate_quality(progress.state, available_tools=self.tools.enabled)
+                    quality = evaluate_quality(progress.state, available_tools=self.tools.available(progress.state, budget))
                     before = progress.state
                     progress.state = _reassess_price_hypotheses(progress.state, quality.premise)
                     step.hypothesis_changes.update(_changes(before, progress.state))
@@ -335,7 +361,10 @@ class ResearchRunner:
             else:
                 detail = quality.reasons[0]
             progress.state = add_research_gap(progress.state, detail)
-        elif quality.goal_satisfied and goal.research_type in {ResearchType.PRICE_COMPARISON, ResearchType.REGULATORY}:
+        elif quality.goal_satisfied and (
+            goal.research_type in {ResearchType.PRICE_COMPARISON, ResearchType.REGULATORY}
+            or any(item.kind is ClaimKind.WEB_REPORT for item in quality.supported_findings)
+        ):
             reason, detail = StopReason.GOAL_SATISFIED, quality.reasons[0]
         else:
             return None
@@ -447,15 +476,17 @@ class ResearchRunner:
             step.validation = "budget_exhausted"
             return StopReason.BUDGET_EXHAUSTED, "The tool call limit was reached."
         try:
-            args = self.tools.authorize(tool, decision.tool_arguments, before)
+            args = self.tools.authorize(tool, decision.tool_arguments, before, budget=budget)
         except ActionRejected as exc:
             step.fingerprint = action_fingerprint(tool, decision.tool_arguments) if exc.code == "duplicate_action" else None
             progress.block(step, exc.code, str(exc))
+            if exc.code == "web_credit_limit":
+                return StopReason.BUDGET_EXHAUSTED, "The web credit limit was reached."
             return None
         if step.contract_valid is None:
             step.contract_valid = True
         budget.remaining_time()
-        progress.state = record_plan(before, decision)
+        progress.state = record_plan(before, decision.model_copy(update={"tool_arguments": args}))
         action = progress.state.planned_actions[-1]
         step.action_id = action.action_id
         step.fingerprint = action_fingerprint(tool, args)
@@ -479,6 +510,8 @@ class ResearchRunner:
         def dispatch() -> ToolResult:
             dispatched.set()
             try:
+                if action.tool_name in WEB_TOOLS:
+                    return self.tools.execute(pending, action, budget=budget)
                 return self.tools.execute(pending, action)
             finally:
                 finished.set()
@@ -526,6 +559,8 @@ class ResearchRunner:
         progress.flag(f"tool_{result.error.code}", observation.summary, step=step.number)
         if abort is not None:
             return abort
+        if result.error.code == WebErrorCode.BUDGET and not set(self.tools.available(progress.state, budget)) & WEB_TOOLS:
+            return StopReason.BUDGET_EXHAUSTED, "The web credit limit was reached."
         if progress.failed_actions >= budget.limits.max_consecutive_failures:
             return StopReason.TOOL_FAILURE, "The consecutive tool failure limit was reached."
         return None
