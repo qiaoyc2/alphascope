@@ -189,6 +189,7 @@ _STOP_EXPLANATIONS = {
     StopReason.LLM_FAILURE: "The model failed to produce usable structured output.",
     StopReason.EXECUTION_ERROR: "A state or execution error ended the run.",
     StopReason.INTERRUPTED: "The run was interrupted.",
+    StopReason.CANCELLED: "The run was cancelled. Completed observations were retained.",
 }
 _BUDGET_DETAILS = {
     "The planning step limit was reached.",

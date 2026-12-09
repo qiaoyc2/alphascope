@@ -127,3 +127,20 @@ free-only settings, publication-date handling, source coverage, and credit limit
 .\.venv\Scripts\python.exe examples\web_research_demo.py --fixture C --report
 .\.venv\Scripts\python.exe evals\run_evals.py --expectations m7b
 ```
+
+### M8A local research API
+
+From the repository root, install the API extra and start a single loopback
+server. The API uses the existing Ollama and provider configuration.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[api]"
+.\.venv\Scripts\python.exe -m uvicorn financial_research_agent.api.app:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-headers --no-access-log --timeout-graceful-shutdown 3
+Invoke-RestMethod http://127.0.0.1:8000/api/health
+```
+
+The [OpenAPI schema](http://127.0.0.1:8000/openapi.json) describes the session,
+run, review, export, and SSE endpoints. History is stored in the Git-ignored
+outputs/local-api directory. The [M8A validation guide](docs/m8a_validation.md)
+covers test setup, persistence, and the frontend handoff. See the
+[approved M8 design](docs/m8_design.md) for the workspace plan.

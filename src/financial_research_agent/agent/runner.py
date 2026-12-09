@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import StrEnum
 from threading import Event
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import Field, ValidationError
@@ -27,6 +29,7 @@ from financial_research_agent.agent.quality import (
     ClaimKind, Completeness, Disposition, QualityAssessment, QualityStatus, evaluate_quality,
 )
 from financial_research_agent.agent.state import add_research_gap, finish_research
+from financial_research_agent.execution import ResearchCancelled, RunControl
 from financial_research_agent.llm_decision import RecommendedAction
 from financial_research_agent.models import (
     ExecutionMetadata, HypothesisStatus, ObservationOutcome, ResearchAction, ResearchGoal,
@@ -52,6 +55,7 @@ class StopReason(StrEnum):
     LLM_FAILURE = "llm_failure"
     EXECUTION_ERROR = "execution_error"
     INTERRUPTED = "interrupted"
+    CANCELLED = "cancelled"
 
 
 class RunIssue(ResearchModel):
@@ -117,14 +121,31 @@ class ResearchRun(ResearchModel):
     quality_gate_terminated: bool = False
 
 
+@dataclass(frozen=True)
+class ResearchActivity:
+    kind: Literal["goal_interpreted", "tool_started", "tool_completed", "tool_failed",
+                  "observation_recorded", "hypothesis_updated"]
+    tool: ToolName | None = None
+    step: int | None = None
+    hypothesis_count: int | None = None
+
+
+ResearchObserver = Callable[[ResearchActivity, ResearchState | None], None]
+
+
 @dataclass
 class _Progress:
     state: ResearchState
+    observer: ResearchObserver | None = None
     steps: list[RunStep] = field(default_factory=list)
     issues: list[RunIssue] = field(default_factory=list)
     failed_actions: int = 0
     rejected_proposals: int = 0
     quality_gate_terminated: bool = False
+
+    def notify(self, activity: ResearchActivity, *, checkpoint: bool = False) -> None:
+        if self.observer is not None:
+            self.observer(activity, self.state if checkpoint else None)
 
     def flag(self, code: str, message: str, *, step: int | None = None) -> None:
         self.issues.append(RunIssue(code=code, message=message, step=step))
@@ -228,17 +249,19 @@ class ResearchRunner:
     def run(
         self, question: str, limits: ResearchLimits | None = None, *, today: date | None = None,
         as_of_date: date | None = None, allow_retrospective_web: bool = False,
+        control: RunControl | None = None, observer: ResearchObserver | None = None,
     ) -> ResearchRun:
         if not question.strip() or len(question) > 2000:
             raise ValueError("research question must contain 1–2000 characters")
         limits = ResearchLimits.model_validate(limits) if limits is not None else ResearchLimits()
-        budget = RunBudget(limits)
+        budget = RunBudget(limits, control=control)
         llm = BudgetedLLM(self.provider, budget)
-        progress = _Progress(ResearchState(goal=ResearchGoal(query=question, objective=question)))
+        progress = _Progress(ResearchState(goal=ResearchGoal(query=question, objective=question)), observer)
         try:
             goal, _ = interpret_goal(question, llm, clock=lambda: today or date.today(),
                                      as_of_date=as_of_date, allow_retrospective_web=allow_retrospective_web)
             progress.state = ResearchState(goal=goal, research_gaps=goal.unresolved_details)
+            progress.notify(ResearchActivity("goal_interpreted"), checkpoint=True)
             quality = evaluate_quality(progress.state, available_tools=self.tools.available(progress.state, budget))
             stop = self._evidence_stop(progress, quality, budget)
             if stop is None:
@@ -249,6 +272,8 @@ class ResearchRunner:
                 if not after_prices:
                     self._seed(progress, llm)
                 stop = self._loop(progress, budget, llm, quality, seed_after_prices=after_prices)
+        except ResearchCancelled:
+            stop = (StopReason.CANCELLED, "Research was cancelled.")
         except DeadlineExceeded:
             stop = (StopReason.BUDGET_EXHAUSTED, "The elapsed-time limit was reached.")
         except LLMRequestBudgetExceeded:
@@ -270,6 +295,9 @@ class ResearchRunner:
             category = exc.category if isinstance(exc, LLMError) else "non_distinct_hypotheses"
             progress.flag("hypothesis_generation_failed", f"Causal hypothesis generation failed ({category}).")
             return False
+        if progress.state.hypotheses:
+            progress.notify(ResearchActivity("hypothesis_updated", hypothesis_count=len(progress.state.hypotheses)),
+                            checkpoint=True)
         return True
 
     def _loop(
@@ -344,6 +372,9 @@ class ResearchRunner:
             step.final_disposition = terminal[0] if terminal else (
                 "execute_tool" if step.tool_executed else "retry_planning"
             )
+            if step.hypothesis_changes:
+                progress.notify(ResearchActivity("hypothesis_updated", step=number,
+                                                 hypothesis_count=len(step.hypothesis_changes)), checkpoint=True)
             if terminal is not None:
                 return terminal
         return StopReason.BUDGET_EXHAUSTED, "The planning step limit was reached."
@@ -508,6 +539,9 @@ class ResearchRunner:
         pending = progress.state
 
         def dispatch() -> ToolResult:
+            if progress.observer is not None:
+                progress.notify(ResearchActivity("tool_started", ToolName(action.tool_name), step.number))
+                budget.remaining_time()
             dispatched.set()
             try:
                 if action.tool_name in WEB_TOOLS:
@@ -518,6 +552,8 @@ class ResearchRunner:
 
         try:
             result = budget.call(dispatch)
+        except ResearchCancelled:
+            raise
         except DeadlineExceeded:
             abort = StopReason.BUDGET_EXHAUSTED, "The elapsed-time limit was reached during a tool call."
             result = _failure(action, "DEADLINE_EXCEEDED", started)
@@ -545,10 +581,17 @@ class ResearchRunner:
             progress.state = observe_result(progress.state, action, result, self.tools.provenance(ToolName(action.tool_name)))
             step.result_id = result.result_id
             step.observation_id = progress.state.observations[-1].observation_id
+            progress.notify(ResearchActivity("tool_failed", ToolName(action.tool_name), step.number))
+            progress.notify(ResearchActivity("observation_recorded", ToolName(action.tool_name), step.number),
+                            checkpoint=True)
             return StopReason.EXECUTION_ERROR, "The invalid result was discarded and the last valid evidence was preserved."
         observation = progress.state.observations[-1]
         step.result_id = result.result_id
         step.observation_id = observation.observation_id
+        tool = ToolName(action.tool_name)
+        if step.tool_executed:
+            progress.notify(ResearchActivity("tool_completed" if result.success else "tool_failed", tool, step.number))
+        progress.notify(ResearchActivity("observation_recorded", tool, step.number), checkpoint=True)
         if result.success:
             progress.failed_actions = 0
             if observation.outcome in {ObservationOutcome.EMPTY, ObservationOutcome.INCOMPLETE}:

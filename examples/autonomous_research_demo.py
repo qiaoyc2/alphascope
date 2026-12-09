@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from collections.abc import Sequence
 from datetime import date
@@ -17,6 +16,7 @@ from financial_research_agent.agent.report_export import export_research_report
 from financial_research_agent.agent.report_narrative import generate_research_report
 from financial_research_agent.agent.runner import ResearchRun, ResearchRunner
 from financial_research_agent.config import load_llm_settings, open_llm_provider
+from financial_research_agent.local_runtime import configured_tools
 from financial_research_agent.models import ObservationProvenance, utc_now
 from financial_research_agent.providers.doj_press_releases import DoJPressReleaseProvider
 from financial_research_agent.providers.market_data import (
@@ -24,9 +24,8 @@ from financial_research_agent.providers.market_data import (
 )
 from financial_research_agent.providers.news import NewsArticle, NewsRequest, NewsSearchResult
 from financial_research_agent.providers.sec_edgar import (
-    SecCompany, SecEdgarProvider, SecExcerpt, SecFiling, SecFilingRequest, SecFilingsResult,
+    SecCompany, SecExcerpt, SecFiling, SecFilingRequest, SecFilingsResult,
 )
-from financial_research_agent.config import create_market_data_provider
 from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.calculator import CalculatorTool
 from financial_research_agent.tools.market_data import MarketDataTool
@@ -132,24 +131,7 @@ def build_tools(scenario: str) -> ToolRegistry:
         )
     if scenario == "live-doj":
         return ToolRegistry(news=NewsTool(DoJPressReleaseProvider()), calculator=calculator)
-    try:
-        sec = SecFilingsTool(SecEdgarProvider(user_agent=os.environ.get("ALPHASCOPE_SEC_USER_AGENT", "")))
-    except ValueError:
-        sec = None  # No approved SEC contact is configured.
-    return ToolRegistry(
-        market_data=MarketDataTool(create_market_data_provider()), calculator=calculator,
-        news=NewsTool(DoJPressReleaseProvider()), sec_filings=sec,
-        web=_configured_web_tool(),
-    )
-
-
-def _configured_web_tool():
-    from financial_research_agent.tools.web_search import WebResearchTool
-
-    try:
-        return WebResearchTool.configured()
-    except ValueError:
-        return None
+    return configured_tools()
 
 
 def report(run: ResearchRun, scenario: str, machine_readable: bool) -> None:

@@ -21,6 +21,9 @@ from financial_research_agent.providers.web_search import (
 from financial_research_agent.tools import ToolName
 
 
+WEB_CREDIT_LEDGER = Path(__file__).resolve().parents[3] / "outputs" / "web-research" / "usage.sqlite3"
+
+
 class SearchCapture(SearchResponse):
     request: WebSearchRequest
     provider: str
@@ -118,9 +121,8 @@ class WebResearchTool:
         settings = settings or load_web_search_settings()
         if not settings.ready:
             return None
-        ledger = Path(__file__).resolve().parents[3] / "outputs" / "web-research" / "usage.sqlite3"
         return cls(TavilyProvider(settings), settings, reserve_monthly=lambda credits: _reserve_local_monthly(
-            ledger, settings.max_monthly_credits, credits,
+            WEB_CREDIT_LEDGER, settings.max_monthly_credits, credits,
         ))
 
     def available(self, tool: ToolName, budget: RunBudget, *, url_count: int = 1) -> bool:

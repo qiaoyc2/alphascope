@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from financial_research_agent.execution import check_provider_cancellation
 from financial_research_agent.config import WebSearchSettings
 from financial_research_agent.models import utc_now
 from financial_research_agent.providers.web_search import (
@@ -140,6 +141,7 @@ class TavilyProvider:
         try:
             if self._session is None:
                 session.trust_env = False
+            check_provider_cancellation()
             with session.post(
                 self.settings.base_url.rstrip("/") + "/" + endpoint, json=payload,
                 headers={"Authorization": f"Bearer {credential}", "Accept": "application/json"},

@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from financial_research_agent.execution import check_provider_cancellation
+
 
 @dataclass(frozen=True)
 class HttpFailure(Exception):
@@ -40,6 +42,7 @@ def fetch_bytes(
         raise ValueError("Invalid HTTP bounds")
     count = 0
     for attempt in range(retries + 1):
+        check_provider_cancellation()
         if before_request is not None:
             before_request()
         count += 1

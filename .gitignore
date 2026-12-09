@@ -10,3 +10,4 @@ build/
 dist/
 /outputs/reports/
 /outputs/web-research/
+/outputs/local-api/

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import requests
 from pydantic import ValidationError
 
+from financial_research_agent.execution import check_provider_cancellation
 from financial_research_agent.config import MarketDataSettings
 from financial_research_agent.models import utc_now
 from financial_research_agent.providers.market_data import (
@@ -45,6 +46,7 @@ class AlpacaProvider:
             "Accept": "application/json",
         }
         for attempt in range(self.settings.max_retries + 1):
+            check_provider_cancellation()
             # Stay below Basic's documented 200 requests/minute for this provider instance.
             if self._last_request_at is not None:
                 self._sleep(max(0, 0.31 - (time.monotonic() - self._last_request_at)))

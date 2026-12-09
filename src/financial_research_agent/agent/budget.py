@@ -12,6 +12,7 @@ from pydantic import Field
 
 from financial_research_agent.models import ResearchModel
 from financial_research_agent.config import WebSearchSettings
+from financial_research_agent.execution import RunControl, provider_control
 from financial_research_agent.providers.llm import (
     DecisionT, LLMError, LLMPerformance, LLMProvider, StructuredLLMResult,
 )
@@ -59,13 +60,15 @@ class WebUsage(ResearchModel):
 
 
 class RunBudget:
-    def __init__(self, limits: ResearchLimits, clock: Callable[[], float] = monotonic):
+    def __init__(self, limits: ResearchLimits, clock: Callable[[], float] = monotonic, *,
+                 control: RunControl | None = None):
         self.limits = limits
         self.clock = clock
         self.started = clock()
         self._llm_requests = 0
         self._lock = Lock()
         self._web = WebUsage()
+        self.control = control
 
     @property
     def elapsed(self) -> float:
@@ -77,6 +80,11 @@ class RunBudget:
             return self._llm_requests
 
     def remaining_time(self) -> float:
+        if self.control is not None:
+            self.control.check()
+        return self._deadline_remaining()
+
+    def _deadline_remaining(self) -> float:
         remaining = self.limits.runtime_seconds - self.elapsed
         if remaining <= 0:
             raise DeadlineExceeded
@@ -147,16 +155,22 @@ class RunBudget:
         def invoke() -> None:
             try:
                 self.remaining_time()
-                replies.put((True, operation()))
+                with provider_control(self.control):
+                    replies.put((True, operation()))
             except BaseException as exc:
                 replies.put((False, exc))
 
-        Thread(target=invoke, daemon=True).start()
+        worker = Thread(target=invoke, daemon=True)
+        if self.control is None:
+            worker.start()
+        else:
+            self.control.start(worker)
         try:
-            succeeded, value = replies.get(timeout=self.remaining_time())
+            succeeded, value = replies.get(timeout=self._deadline_remaining())
         except Empty:
             raise DeadlineExceeded from None
-        self.remaining_time()
+        # Preserve a tool result that completed during cancellation.
+        self._deadline_remaining()
         if not succeeded:
             assert isinstance(value, BaseException)
             raise value

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from pydantic import Field, HttpUrl, ValidationError
 
+from financial_research_agent.execution import check_provider_cancellation
 from financial_research_agent.models import (
     ExecutionMetadata,
     ResearchModel,
@@ -225,6 +226,7 @@ class MarketDataTool:
             )
             stock_calls = stock.request_count if stock.request_count is not None else 1
             api_calls = stock_calls + 1
+            check_provider_cancellation()
             benchmark_history = self._validate_response(
                 self.provider.get_price_history(benchmark_request), benchmark_request
             )

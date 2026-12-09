@@ -19,6 +19,7 @@ from yfinance.exceptions import (
     YFTzMissingError,
 )
 
+from financial_research_agent.execution import check_provider_cancellation
 from financial_research_agent.models import utc_now
 from financial_research_agent.providers.market_data import (
     MarketDataError,
@@ -50,6 +51,7 @@ class YahooFinanceProvider:
     def get_price_history(self, request: PriceHistoryRequest) -> PriceHistory:
         # Revalidate because the provider can also be called without the tool.
         request = PriceHistoryRequest.model_validate(request)
+        check_provider_cancellation()
         ticker = yf.Ticker(request.ticker)
         try:
             frame = ticker.history(
@@ -72,6 +74,7 @@ class YahooFinanceProvider:
                     MarketDataErrorCode.NO_DATA,
                     "No daily prices were returned for this ticker and date range",
                 )
+            check_provider_cancellation()
             metadata = ticker.history_metadata
         except YFRateLimitError as exc:
             raise MarketDataError(
