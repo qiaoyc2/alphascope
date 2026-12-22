@@ -62,6 +62,11 @@ class ToolRegistry:
             return self.enabled
         return tuple(tool for tool in self.enabled if tool not in WEB_TOOLS or (
             state.goal.research_type is not ResearchType.PRICE_COMPARISON
+            # A search lead cannot settle an upcoming date. Leave enough credit
+            # and URL capacity to examine at least one result.
+            and (tool is not ToolName.WEB_SEARCH or not state.goal.event_reference_date
+                 or budget.web_available(tool, self.web.provider.search_credit_cost
+                                         + self.web.provider.extraction_credit_cost(1), self.web.settings, urls=1))
             and self.web.available(tool, budget)
             and (tool is not ToolName.WEB_EXTRACT or available_source_ids(state))
         ))

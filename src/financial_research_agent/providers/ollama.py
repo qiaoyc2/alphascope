@@ -6,7 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 import requests
 from pydantic import ValidationError
@@ -25,8 +25,18 @@ def _count(data: dict[str, Any], key: str) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+class AttemptMonitor(Protocol):
+    """Optional local evaluation hook. Never persist message text."""
+
+    def preflight(self, messages: list[dict[str, str]], output_limit: int) -> None: ...
+
+    def record(self, performance: LLMPerformance) -> None: ...
+
+
 class OllamaProvider:
-    def __init__(self, settings: LLMSettings, *, session: requests.Session | None = None):
+    def __init__(self, settings: LLMSettings, *, session: requests.Session | None = None,
+                 monitor: AttemptMonitor | None = None):
+        self.monitor = monitor
         self.settings = settings
         self.session = session if session is not None else requests.Session()
         # Local traffic must not follow environment-configured HTTP proxies.
@@ -78,6 +88,8 @@ class OllamaProvider:
         overall_start = time.perf_counter()
         durations = []
         for attempt in range(1, retries + 2):
+            if self.monitor is not None:
+                self.monitor.preflight(payload["messages"], output_limit)
             timeout = min(self.settings.timeout_seconds, before_attempt())
             start = time.perf_counter()
             data: dict[str, Any] = {}
@@ -149,6 +161,8 @@ class OllamaProvider:
                 error_category=category,
                 attempt_durations_seconds=tuple(durations),
             )
+            if self.monitor is not None:
+                self.monitor.record(performance)
             # No prompt, response text, reasoning, exception body, or secrets.
             logger.info("llm_request %s", performance.model_dump_json())
             if category is None and decision is not None:

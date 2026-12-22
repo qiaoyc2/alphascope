@@ -220,11 +220,12 @@ def create_app(
     ) -> EventStream:
         cursor = after if last_event_id is None else last_event_id
         initial = service.events(run_id, cursor)
-        if cursor < initial.first_id - 1 or cursor > initial.last_id:
+        # Zero requests a fresh replay from the oldest retained event.
+        if (cursor and cursor < initial.first_id - 1) or cursor > initial.last_id:
             raise LocalError("invalid_cursor")
 
         async def stream() -> AsyncIterator[str]:
-            position = cursor
+            position = cursor or max(0, initial.first_id - 1)
             page = initial
             heartbeat_at = monotonic() + heartbeat_seconds
             while True:

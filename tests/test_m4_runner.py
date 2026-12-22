@@ -128,7 +128,9 @@ def test_loop_dispatches_three_different_actions_as_the_state_changes():
         }])
 
     model = Model(draft(), SEEDS, plan("market_data"), calculate, find_filings, assess)
-    result = ResearchRunner(model, registry(price=FixturePrices(), sec=FixtureFilings(), calculator=True)).run(PRICE_Q)
+    result = ResearchRunner(model, registry(price=FixturePrices(), sec=FixtureFilings(), calculator=True)).run(
+        PRICE_Q, ResearchLimits(max_steps=5, max_tool_calls=5, max_llm_requests=8, runtime_seconds=180),
+    )
     state = result.state
     assert [a.tool_name for a in state.completed_actions] == ["market_data", "calculator", "sec_filings"]
     assert result.statistics.planning_steps == 4 and result.statistics.llm_requests == 6

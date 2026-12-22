@@ -56,7 +56,11 @@ def _serve(directory: Path) -> None:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        (directory / "port").write_text(str(listener.getsockname()[1]), encoding="ascii")
+        # Publish only the complete port number. A reader can otherwise see an
+        # empty file between creation and the first write during a restart.
+        pending = directory / "port.tmp"
+        pending.write_text(str(listener.getsockname()[1]), encoding="ascii")
+        pending.replace(directory / "port")
         server.run(sockets=[listener])
 
 

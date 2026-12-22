@@ -23,12 +23,12 @@ T = TypeVar("T")
 
 
 class ResearchLimits(ResearchModel):
-    max_steps: int = Field(default=5, ge=1, le=100, strict=True)
-    max_tool_calls: int = Field(default=5, ge=0, le=100, strict=True)
+    max_steps: int = Field(default=8, ge=1, le=100, strict=True)
+    max_tool_calls: int = Field(default=8, ge=0, le=100, strict=True)
     max_consecutive_failures: int = Field(default=2, ge=1, le=100, strict=True)
     max_repeated_proposals: int = Field(default=2, ge=1, le=100, strict=True)
-    max_llm_requests: int = Field(default=8, ge=1, le=200, strict=True)
-    runtime_seconds: float = Field(default=180, gt=0, le=3600, allow_inf_nan=False, strict=True)
+    max_llm_requests: int = Field(default=12, ge=1, le=200, strict=True)
+    runtime_seconds: float = Field(default=240, gt=0, le=3600, allow_inf_nan=False, strict=True)
 
 
 class DeadlineExceeded(Exception):
@@ -37,6 +37,8 @@ class DeadlineExceeded(Exception):
 
 class LLMRequestBudgetExceeded(Exception):
     """No further requests may be sent to the language model."""
+
+    detail = "The LLM request limit was reached."
 
 
 class WebAttempt(ResearchModel):

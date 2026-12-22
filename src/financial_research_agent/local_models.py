@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, FiniteFloat, StringConstraints
 
+from financial_research_agent.agent.budget import ResearchLimits
 from financial_research_agent.agent.quality import QualityStatus
 from financial_research_agent.agent.report import ResearchReport
 from financial_research_agent.agent.runner import StopReason
@@ -69,6 +70,7 @@ class Usage(ResearchModel):
     extraction_attempts: int
     search_credits_reserved: int
     search_credits_reported: float | None
+    limits: ResearchLimits | None = None
 
 
 class RunSummary(ResearchModel):

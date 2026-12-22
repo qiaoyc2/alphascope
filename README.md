@@ -55,11 +55,16 @@ historical market data, calculations, SEC filings, and DOJ press-release titles.
 The DOJ source returns title metadata and SEC document excerpts can be incomplete.
 The simulated scenarios label their observations.
 
-`ResearchLimits` defaults to five planning steps, five tool calls, eight Ollama
+`ResearchLimits` defaults to eight planning steps, eight tool calls, twelve Ollama
 requests, two consecutive tool failures, two redundant or invalid proposals, and
-180 seconds. A budget stop preserves the partial state. A goal-satisfied stop
+240 seconds. The CLI, local API, and browser use these defaults. The CLI supports
+`--steps`, `--tool-calls`, `--llm-requests`, and `--seconds` overrides. Existing
+frozen evaluations use their historical limits. A budget stop preserves the
+partial state. A goal-satisfied stop
 requires scoped evidence. A contradicted price premise stops for clarification.
 See [M4 validation](docs/m4_validation.md) for the run results and stop conditions.
+See [M8C.1 validation](docs/m8c1_validation.md) for the budget comparison and
+company-event evidence policy.
 
 ## M5 research quality and evaluation
 
@@ -144,3 +149,19 @@ run, review, export, and SSE endpoints. History is stored in the Git-ignored
 outputs/local-api directory. The [M8A validation guide](docs/m8a_validation.md)
 covers test setup, persistence, and the frontend handoff. See the
 [approved M8 design](docs/m8_design.md) for the workspace plan.
+
+### M8B local research workspace
+
+Start FastAPI from the repository root as shown above. In a second terminal,
+from the same checkout, run the frontend with Node.js 24 and npm.
+
+```powershell
+npm --prefix frontend ci
+npm --prefix frontend run dev
+```
+
+Open the [AlphaScope workspace](http://127.0.0.1:3000/). The frontend connects to
+the local API on port 8000. Use `npm --prefix frontend run build` and
+`npm --prefix frontend start` for a production
+build. See the [M8B validation guide](docs/m8b_validation.md) for the isolated
+fixture workflow, generated types, browser tests, and screenshots.

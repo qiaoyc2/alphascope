@@ -10,6 +10,7 @@ from typing import Self
 
 from pydantic import Field, model_validator
 
+from financial_research_agent.agent.event_timing import EventDateStatus, upcoming_event
 from financial_research_agent.agent.observe import SourceFact, describe_result
 from financial_research_agent.agent.goal import without_as_of
 from financial_research_agent.agent.premise import (
@@ -17,12 +18,14 @@ from financial_research_agent.agent.premise import (
 )
 from financial_research_agent.agent.web_evidence import (
     PRIMARY_CLASSES, WebLeadRole, WebSourceAssessment, article_groups, assess_web_record, linked_web_records,
+    schedule_statement,
 )
 from financial_research_agent.models import (
     Evidence, Observation, ObservationOutcome, ObservationProvenance, ResearchAction, ResearchGoal, ResearchModel,
     ResearchState, ResearchType, ToolResult,
 )
 from financial_research_agent.providers.market_data import PriceBasis
+from financial_research_agent.agent.stock_intent import comparison_pair, mentions_security, performance_lookup
 from financial_research_agent.providers.sec_edgar import SecExcerpt
 from financial_research_agent.providers.web_search import WEB_TOOLS, Extraction, SearchHit
 from financial_research_agent.tools import ToolName
@@ -578,6 +581,11 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
         }[source.tool]
         if source.tool is ToolName.WEB_EXTRACT and item.claim.startswith(("Reported by ", "Attributed interpretation in ")):
             kind = ClaimKind.WEB_REPORT
+        elif source.tool is ToolName.WEB_EXTRACT and goal.event_reference_date and any(
+            record.url == str(item.source_url) and schedule_statement(record, goal) == item.claim
+            for record in source.web_sources
+        ):
+            kind = ClaimKind.WEB_REPORT
         support = SupportStatus.NOT_EVALUATED
         if disputed.intersection(item.observation_ids):
             support = SupportStatus.CONTRADICTED
@@ -631,7 +639,7 @@ def evaluate_quality(state: ResearchState, *, available_tools: tuple[ToolName, .
         state, available_tools, scoped, contradictions, premise.conditional_valid is False, causal, supported,
         scoped_observations, retrievals,
     )
-    if leads and status is QualityStatus.INSUFFICIENT:
+    if leads and status is QualityStatus.INSUFFICIENT and not goal.event_reference_date:
         status = QualityStatus.PARTIAL
     rejected = sum(not check.valid for check in checks)
     reasons = list(dict.fromkeys(needs or ["The scoped factual finding is backed by validated source records."]))
@@ -713,6 +721,8 @@ def _outcome(
         return QualityStatus.PARTIAL, Disposition.CLARIFY, ["Confirm the intended price premise or period."]
     if _PRIVATE.search(query):
         return QualityStatus.UNSUPPORTED, Disposition.STOP_UNRESOLVED, ["Private communications require an authorized source or supplied record."]
+    if goal.event_reference_date:
+        return _upcoming_outcome(goal, tools, supported, retrievals)
 
     dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", without_as_of(query))
     dates_match = not dates or (
@@ -733,7 +743,7 @@ def _outcome(
         preferred = {ToolName.NEWS, ToolName.SEC_FILINGS, ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT} if readings else {ToolName.MARKET_DATA}
     elif goal.research_type is ResearchType.PRICE_COMPARISON:
         preferred = {ToolName.MARKET_DATA}
-        comparative = bool(_COMPARATIVE.search(query))
+        comparative = bool(_COMPARATIVE.search(query) or comparison_pair(query))
         basis = PriceBasis.RAW_CLOSE if _RAW_PRICE.search(query) else (
             PriceBasis.ADJUSTED_CLOSE if _ADJUSTED_PRICE.search(query) else None
         )
@@ -744,12 +754,13 @@ def _outcome(
         endpoint_only = readings and all(item.session_count == 2 for item in readings)
         needs_price_path = bool(_PRICE_PATH.search(query) or _EXHAUSTIVE.search(query))
         endpoint_request = endpoint_only and _asks_for_endpoint_return(query, goal.ticker)
-        if (covered and len({item.scope for item in readings}) == 1 and dates_match and simple_request and _RETURN.search(query)
+        if (covered and len({item.scope for item in readings}) == 1 and dates_match and simple_request
+            and (_RETURN.search(query) or performance_lookup(query))
             and not needs_price_path and (not endpoint_only or endpoint_request)
             and not _OTHER_PRICE_METRICS.search(query)
-            and goal.ticker and _mentions(query, {goal.ticker})
+            and goal.ticker and mentions_security(query, goal.ticker)
             and (basis is None or readings[0].price_basis is basis)
-            and (not comparative or (goal.benchmark and _mentions(query, {goal.benchmark})))):
+            and (not comparative or (goal.benchmark and mentions_security(query, goal.benchmark)))):
             return QualityStatus.SUFFICIENT, Disposition.COMPLETE, []
         needs = ["Verify the requested ticker, period and calculation basis with matching price data."]
         if endpoint_only and (needs_price_path or not endpoint_request):
@@ -788,6 +799,42 @@ def _outcome(
         needs.append("Available tools do not cover the remaining research need.")
         return (QualityStatus.PARTIAL if supported else QualityStatus.INSUFFICIENT), Disposition.STOP_UNRESOLVED, needs
     return (QualityStatus.PARTIAL if supported else QualityStatus.INSUFFICIENT), Disposition.CONTINUE, needs
+
+
+def _upcoming_outcome(
+    goal: ResearchGoal, tools: tuple[ToolName, ...] | None, supported: list[ResearchFinding],
+    retrievals: dict[str, _Retrieved],
+) -> tuple[QualityStatus, Disposition, list[str]]:
+    event = upcoming_event(goal.query)
+    resolved = []
+    for finding in supported:
+        for oid in finding.observation_ids:
+            source = retrievals[oid]
+            resolved.extend(
+                record.event_timing for record in source.assessment.web_sources
+                if record.event_timing and schedule_statement(record, goal) == finding.statement
+                and any(fact.url == record.url and fact.claim == finding.statement for fact in source.facts)
+            )
+    confirmed = {item.start for item in resolved if item.status is EventDateStatus.CONFIRMED}
+    if len(confirmed) == 1 and goal.query.count("?") <= 1 and not _COMPOUND.search(goal.query):
+        return QualityStatus.SUFFICIENT, Disposition.COMPLETE, []
+    needs = [f"Verify the requested upcoming {event} date in an issuer schedule."]
+    if len(confirmed) > 1:
+        needs = [f"Reconcile the different dates in the issuer materials for the upcoming {event}."]
+    estimates = [item for item in resolved if item.status is EventDateStatus.ESTIMATE]
+    if any(a.end < b.start or b.end < a.start for i, a in enumerate(estimates) for b in estimates[i + 1:]):
+        needs.append("The unofficial estimates disagree. The available evidence does not resolve the difference.")
+    records = [record for item in retrievals.values() for record in item.assessment.web_sources]
+    if any(record.event_timing and record.event_timing.status is EventDateStatus.AMBIGUOUS for record in records):
+        needs.append("Some extracted timing information lacks an unambiguous future calendar date.")
+    investigated = {record.source_id for record in records if record.stage == "extraction"}
+    pending = any(record.stage == "search" and record.schedule_lead and record.source_id not in investigated
+                  for record in records)
+    useful = tools is None or ToolName.WEB_SEARCH in tools or (ToolName.WEB_EXTRACT in tools and pending)
+    if tools is not None and not useful:
+        needs.append("Available tools do not cover the remaining research need.")
+    disposition = Disposition.CONTINUE if useful else Disposition.STOP_UNRESOLVED
+    return (QualityStatus.PARTIAL if supported else QualityStatus.INSUFFICIENT), disposition, needs
 
 
 def _verified_announcement_lookup(

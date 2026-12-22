@@ -333,6 +333,20 @@ def test_event_retention_preserves_monotonic_ids(tmp_path, monkeypatch):
     assert [event.id for event in repo.events(run.id, 4).events] == [5, 6, 7]
 
 
+def test_fresh_sse_replay_starts_at_oldest_retained_event(local, monkeypatch):
+    import financial_research_agent.storage.sqlite as storage
+
+    monkeypatch.setattr(storage, "EVENT_LIMIT", 3)
+    client, _ = local
+    run_id = submit(client, session(client), RETURN)
+    await_run(client, run_id)
+    assert client.get(f"/api/runs/{run_id}/events?after=1").status_code == 409
+    replay = events(client, run_id, after=0)
+    assert [item["id"] for item in replay] == [6, 7, 8]
+    assert replay[-1]["type"] == "run_completed"
+    assert events(client, run_id, last=8) == []
+
+
 def test_missing_and_unsafe_artifact_references(tmp_path):
     runtime = FixtureRuntime()
     with TestClient(create_app(tmp_path, runtime), base_url=BASE_URL) as client:

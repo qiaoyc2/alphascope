@@ -73,6 +73,7 @@ def _usage(stats: RunStatistics) -> Usage:
         provider_calls_reported=stats.provider_calls_reported, elapsed_seconds=stats.elapsed_seconds,
         search_attempts=web.search_attempts, extraction_attempts=web.extraction_attempts,
         search_credits_reserved=web.reserved_credits, search_credits_reported=web.reported_credits,
+        limits=stats.limits,
     )
 
 

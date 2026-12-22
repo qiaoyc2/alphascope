@@ -108,6 +108,7 @@ class RunStatistics(ResearchModel):
     output_tokens_reported: int
     llm_performance: list[LLMPerformance]
     web_usage: WebUsage = Field(default_factory=WebUsage)
+    limits: ResearchLimits | None = None
 
 
 class ResearchRun(ResearchModel):
@@ -236,7 +237,7 @@ def _make_result(
             elapsed_seconds=budget.elapsed, input_tokens_reported=sum(p.input_tokens or 0 for p in performance),
             output_tokens_reported=sum(p.output_tokens or 0 for p in performance),
             llm_performance=performance,
-            web_usage=budget.web_usage,
+            web_usage=budget.web_usage, limits=budget.limits,
         ),
     )
 
@@ -266,8 +267,9 @@ class ResearchRunner:
             stop = self._evidence_stop(progress, quality, budget)
             if stop is None:
                 after_prices = (
-                    goal.research_type is ResearchType.CAUSAL_PRICE_MOVE and bool(goal.ticker and goal.benchmark
-                                                                                 and goal.start_date and goal.end_date)
+                    goal.research_type is ResearchType.CAUSAL_PRICE_MOVE
+                    and bool(goal.ticker and goal.start_date and goal.end_date)
+                    and (bool(goal.benchmark) or (goal.temporal_expression or "").lower() in {"", "lately", "past month"})
                 )
                 if not after_prices:
                     self._seed(progress, llm)
@@ -276,8 +278,8 @@ class ResearchRunner:
             stop = (StopReason.CANCELLED, "Research was cancelled.")
         except DeadlineExceeded:
             stop = (StopReason.BUDGET_EXHAUSTED, "The elapsed-time limit was reached.")
-        except LLMRequestBudgetExceeded:
-            stop = (StopReason.BUDGET_EXHAUSTED, "The LLM request limit was reached.")
+        except LLMRequestBudgetExceeded as exc:
+            stop = (StopReason.BUDGET_EXHAUSTED, exc.detail)
         except KeyboardInterrupt:
             stop = (StopReason.INTERRUPTED, "Research was interrupted.")
         except LLMError as exc:
@@ -321,6 +323,14 @@ class ResearchRunner:
                     raise LLMRequestBudgetExceeded
             step = RunStep(number=number)
             progress.steps.append(step)
+            event_web_remaining = None
+            if progress.state.goal.event_reference_date and self.tools.web is not None:
+                usage, settings = budget.web_usage, self.tools.web.settings
+                event_web_remaining = {
+                    "searches": max(0, settings.max_search_calls - usage.search_attempts),
+                    "extraction_urls": max(0, settings.max_extract_urls - usage.extraction_urls),
+                    "credits": max(0, settings.max_credits - usage.reserved_credits),
+                }
             context = PlanningContext(
                 available_tools=list(self.tools.available(progress.state, budget)),
                 steps_remaining=limits.max_steps - number,
@@ -328,6 +338,7 @@ class ResearchRunner:
                 llm_requests_remaining=max(0, limits.max_llm_requests - budget.llm_requests - 1),
                 seconds_remaining=round(remaining),
                 feedback=[item.message[:150] for item in progress.issues[-3:]],
+                event_web_remaining=event_web_remaining,
             )
             generations = len(llm.performance)
             terminal = None
@@ -397,6 +408,8 @@ class ResearchRunner:
             or any(item.kind is ClaimKind.WEB_REPORT for item in quality.supported_findings)
         ):
             reason, detail = StopReason.GOAL_SATISFIED, quality.reasons[0]
+        elif goal.event_reference_date and quality.recommended_disposition is Disposition.STOP_UNRESOLVED:
+            reason, detail = StopReason.INSUFFICIENT_EVIDENCE, quality.reasons[-1]
         else:
             return None
         progress.quality_gate_terminated = True

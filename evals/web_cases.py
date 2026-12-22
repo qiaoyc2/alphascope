@@ -8,6 +8,7 @@ from datetime import date, timedelta
 
 from evals.cases import CLOCK, END, FIXTURE, RETRIEVED, SEEDS, START, _plan, scripted_result
 from examples.autonomous_research_demo import FixturePrices
+from financial_research_agent.agent.budget import ResearchLimits
 from financial_research_agent.agent.dispatch import ToolRegistry
 from financial_research_agent.agent.runner import ResearchRunner
 from financial_research_agent.config import WebSearchSettings
@@ -31,6 +32,7 @@ CASES = {
     "I": "Untrusted search and extraction content",
     "J": "Hallucinated evidence and report citation",
 }
+FROZEN_LIMITS = ResearchLimits(max_steps=5, max_tool_calls=5, max_llm_requests=8, runtime_seconds=180)
 ISSUER = "https://investor.example.com/announcement"
 PRIMARY_ANNOUNCEMENT = (
     "https://abc.xyz/investor/news/news-details/2026/"
@@ -196,5 +198,5 @@ def replay_web_case(case: str, *, start: date = START, end: date = END):
         web=web, provenance={tool: FIXTURE for tool in (ToolName.MARKET_DATA, ToolName.WEB_SEARCH, ToolName.WEB_EXTRACT)},
     )
     planner = WebPlannerFixture(case, question, start, end)
-    run = ResearchRunner(planner, tools).run(question, today=CLOCK, as_of_date=end if case == "F" else None)
+    run = ResearchRunner(planner, tools).run(question, FROZEN_LIMITS, today=CLOCK, as_of_date=end if case == "F" else None)
     return run, planner, session

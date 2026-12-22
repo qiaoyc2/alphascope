@@ -6,8 +6,10 @@ import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field
+from financial_research_agent.agent.event_timing import EventDateStatus, EventTiming, event_terms, schedule_timing, upcoming_event
 
 from financial_research_agent.models import ResearchGoal, ResearchModel, ResearchState, ResearchType, ToolResult
 from financial_research_agent.providers.web_search import Extraction, SearchHit, SourceClass, WebDate
@@ -73,6 +75,9 @@ class WebSourceAssessment(ResearchModel):
     truncated: bool = False
     duplicate_of: str | None = None
     duplication_basis: str | None = None
+    issuer_candidate: bool = False
+    event_timing: EventTiming | None = None
+    schedule_lead: bool = False
 
 
 def linked_web_records(result: ToolResult, state: ResearchState) -> list[tuple[SearchHit, Extraction | None, str]]:
@@ -91,6 +96,33 @@ def _mentions_subject(text: str, goal: ResearchGoal, *, benchmark: bool = True) 
     )
 
 
+_ISSUER_SECTION = re.compile(
+    r"(?:^|[./-])(?:investors?|investor-relations|newsroom|ir|financial-reports|financial-calendar|events)(?:[./-]|$)", re.I
+)
+_CALENDAR = re.compile(r"\b(?:financial (?:reports|calendar)|investor events|events (?:calendar|and presentations))\b", re.I)
+_ARCHIVAL_TITLE = re.compile(r"\b(?:replay|transcript|archive|recap)\b", re.I)
+_ENTITY_SUFFIX = re.compile(r",?\s+(?:incorporated|inc|corporation|corp|limited|ltd|plc|llc)\.?$", re.I)
+
+
+def _issuer_source(goal: ResearchGoal, hit: SearchHit) -> bool:
+    if not goal.company:
+        return False
+    company = _ENTITY_SUFFIX.sub("", goal.company)
+    slug = re.sub(r"[^a-z0-9]", "", company.lower())
+    if hit.source_class is SourceClass.COMPANY and hit.publisher and _mentions_subject(hit.publisher, goal, benchmark=False):
+        return True
+    url = urlsplit(hit.url)
+    labels = (url.hostname or "").split(".")
+    if len(labels) < 2:
+        return False
+    suffix = 2 if len(labels[-1]) == 2 and labels[-2] in {"co", "com", "org", "net"} else 1
+    return bool(
+        slug and len(labels) > suffix and labels[-suffix - 1].replace("-", "") == slug
+        and _ISSUER_SECTION.search(".".join(labels[:-suffix - 1]) + "/" + url.path.lstrip("/"))
+        and _mentions_subject(hit.title, goal, benchmark=False)
+    )
+
+
 def assess_web_record(
     goal: ResearchGoal, hit: SearchHit, extracted: Extraction | None, provider: str, *, gap: str = "",
 ) -> WebSourceAssessment:
@@ -98,6 +130,10 @@ def assess_web_record(
     updated = (extracted.updated if extracted else None) or hit.updated
     effective = hit.model_copy(update={"publication": publication, "updated": updated})
     eligible = cutoff_safe(hit, goal.as_of_date, extracted)
+    if goal.event_reference_date:
+        # Reject known future page metadata, even without a historical cutoff.
+        eligible &= all(stamp is None or stamp.day <= goal.event_reference_date
+                        for stamp in (hit.publication, hit.updated, publication, updated))
     date_scope = publication_scope(effective, goal.start_date, goal.end_date)
     status = extracted.status if extracted else "snippet"
     text = f"{hit.title} {extracted.excerpt if extracted else hit.snippet}"
@@ -111,10 +147,42 @@ def assess_web_record(
     match = sorted((search_topics | requested) & content_terms)
     title_match = (search_topics | requested) & set(web_search_terms(hit.title))
     schedule_request = goal.research_type is not ResearchType.CAUSAL_PRICE_MOVE and _SCHEDULE_REQUEST.search(goal.query)
+    event = upcoming_event(goal.query) if goal.event_reference_date else None
+    issuer_candidate = bool(event and _issuer_source(goal, hit))
+    event_text = extracted.excerpt if extracted else hit.snippet
+    direct_event = bool(event and company_match and (
+        event_terms(event, text) or (issuer_candidate and _CALENDAR.search(hit.title))
+    ))
+    timing = None
+    schedule_lead = False
     if not eligible or (date_scope == "outside" and not goal.allow_retrospective_web):
         role = WebLeadRole.DATE_EXCLUDED
     elif _BLOCKED_TITLE.search(hit.title) or status in {"unavailable", "unsafe", "missing"}:
         role = WebLeadRole.INACCESSIBLE
+    elif event:
+        role = WebLeadRole.DIRECT if direct_event else WebLeadRole.LOW
+        if direct_event or (company_match and event == "earnings call" and event_terms("earnings release", text)):
+            # An externally supplied classification never suffices. An issuer
+            # claim also needs attributable content from the discovered page.
+            issuer_content = issuer_candidate and _mentions_subject(event_text, goal, benchmark=False)
+            read = schedule_timing(
+                goal, hit.title, event_text, primary=issuer_content,
+                mentions_subject=lambda clause: _mentions_subject(clause, goal, benchmark=False),
+            )
+            if read and read.status is EventDateStatus.RELATED_ESTIMATE:
+                role = WebLeadRole.DIRECT
+            if extracted:
+                timing = read
+            else:
+                classification = read.status if read else None
+                active_issuer_lead = direct_event and issuer_candidate and (
+                    classification in {EventDateStatus.CONFIRMED, EventDateStatus.REVIEWED} or (
+                        classification is not EventDateStatus.HISTORICAL and not _ARCHIVAL_TITLE.search(hit.title)
+                    )
+                )
+                schedule_lead = bool(
+                    active_issuer_lead or classification in {EventDateStatus.ESTIMATE, EventDateStatus.RELATED_ESTIMATE}
+                )
     elif _ADMIN.search(hit.title) and not (schedule_request and _SCHEDULE_REQUEST.search(hit.title)):
         role = WebLeadRole.ADMIN
     elif _MARKET_CONTEXT.search(hit.title):
@@ -134,7 +202,28 @@ def assess_web_record(
         relevant=role in {WebLeadRole.DIRECT, WebLeadRole.CONTEXT} and subject_match,
         lead_role=role, matched_topics=match[:5],
         truncated=bool(extracted and extracted.truncated),
+        issuer_candidate=issuer_candidate, event_timing=timing, schedule_lead=schedule_lead,
     )
+
+
+def schedule_statement(coverage: WebSourceAssessment, goal: ResearchGoal) -> str | None:
+    timing = coverage.event_timing
+    if timing is None or not coverage.relevant:
+        return None
+    publisher = coverage.publisher or coverage.domain
+    subject = goal.company or goal.ticker
+    event = upcoming_event(goal.query)
+    if timing.status is EventDateStatus.CONFIRMED:
+        return f"Reported by {publisher}: {subject} scheduled its {event} for {timing.label}."
+    if timing.status in {EventDateStatus.ESTIMATE, EventDateStatus.RELATED_ESTIMATE}:
+        target = event if timing.status is EventDateStatus.ESTIMATE else "earnings release"
+        return f"Reported by {publisher}: Unofficial estimate for the {subject} {target} is {timing.label}."
+    if timing.status is EventDateStatus.REVIEWED:
+        return (
+            f"As of {goal.event_reference_date}, the issuer material reviewed ({publisher}) "
+            f"did not establish a confirmed upcoming {event} date."
+        )
+    return None
 
 
 def reported_statement(hit: SearchHit, extracted: Extraction, goal: ResearchGoal) -> str | None:

@@ -110,6 +110,7 @@ class ResearchGoal(ResearchModel):
     start_date: date | None = None
     end_date: date | None = None
     as_of_date: date | None = None
+    event_reference_date: date | None = None
     allow_retrospective_web: bool = False
     assumptions: list[NonEmptyStr] = Field(default_factory=list)
     unresolved_details: list[NonEmptyStr] = Field(default_factory=list)

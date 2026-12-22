@@ -176,10 +176,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=SCENARIOS, default="fixture")
     parser.add_argument("--question", help="Override the scenario's research question")
-    parser.add_argument("--steps", type=int, default=5)
-    parser.add_argument("--tool-calls", type=int, default=5)
-    parser.add_argument("--llm-requests", type=int, default=8)
-    parser.add_argument("--seconds", type=float, default=180)
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--tool-calls", type=int)
+    parser.add_argument("--llm-requests", type=int)
+    parser.add_argument("--seconds", type=float)
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="Print the existing machine-readable research trace.")
     output.add_argument("--report", action="store_true", help="Print a cited Markdown research report.")
@@ -214,10 +214,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     research_report = generate_research_report(run, provider)
     else:
         try:
-            limits = ResearchLimits(
-                max_steps=args.steps, max_tool_calls=args.tool_calls, max_llm_requests=args.llm_requests,
-                runtime_seconds=args.seconds,
-            )
+            overrides = {"max_steps": args.steps, "max_tool_calls": args.tool_calls,
+                         "max_llm_requests": args.llm_requests, "runtime_seconds": args.seconds}
+            limits = ResearchLimits.model_validate({key: value for key, value in overrides.items() if value is not None})
             settings = load_llm_settings()
         except ValueError:
             parser.error("Invalid research limits or local LLM configuration.")

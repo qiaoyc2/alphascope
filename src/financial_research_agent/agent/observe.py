@@ -8,7 +8,9 @@ from uuid import uuid4
 
 from financial_research_agent.agent.hypotheses import incomplete_sec_excerpt
 from financial_research_agent.agent.planning import record_observation
-from financial_research_agent.agent.web_evidence import WebLeadRole, assess_web_record, linked_web_records, reported_statement
+from financial_research_agent.agent.web_evidence import (
+    WebLeadRole, assess_web_record, linked_web_records, reported_statement, schedule_statement,
+)
 from financial_research_agent.models import (
     Evidence, Observation, ObservationOutcome, ObservationProvenance,
     ResearchAction, ResearchState, ToolResult,
@@ -126,9 +128,10 @@ def _web_finding(result: ToolResult, state: ResearchState) -> Finding:
             in_scope = coverage.date_scope in {"inside", "undated_scope"} or (
                 coverage.date_scope == "outside" and state.goal.allow_retrospective_web
             )
-            statement = reported_statement(hit, extraction, state.goal) if in_scope and coverage.lead_role in {
-                WebLeadRole.DIRECT, WebLeadRole.CONTEXT,
-            } else None
+            statement = None
+            if in_scope and coverage.lead_role in {WebLeadRole.DIRECT, WebLeadRole.CONTEXT}:
+                statement = (schedule_statement(coverage, state.goal) if state.goal.event_reference_date
+                             else reported_statement(hit, extraction, state.goal))
             claim = statement or f"Bounded source text retrieved from {hit.publisher or hit.domain}."
         else:
             continue

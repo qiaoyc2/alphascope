@@ -14,7 +14,6 @@ if __package__ in {None, ""}:
 from evals.cases import END, START
 from evals.web_cases import CASES, replay_web_case
 from examples.autonomous_research_demo import build_tools
-from financial_research_agent.agent.budget import ResearchLimits
 from financial_research_agent.agent.report import build_research_report, render_report_markdown
 from financial_research_agent.agent.report_export import export_research_report
 from financial_research_agent.agent.runner import ResearchRunner
@@ -50,8 +49,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         with open_llm_provider(load_llm_settings()) as provider:
             run = ResearchRunner(provider, tools).run(
-                question, ResearchLimits(max_steps=6, max_tool_calls=5, max_llm_requests=9),
-                as_of_date=args.as_of,
+                question, as_of_date=args.as_of,
             )
     else:
         if (args.question or args.as_of or args.ticker.upper() != "GOOGL" or args.benchmark.upper() != "QQQ"):

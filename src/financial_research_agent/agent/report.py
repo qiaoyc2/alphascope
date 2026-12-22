@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import Field, FiniteFloat, HttpUrl, model_validator
 
+from financial_research_agent.agent.budget import ResearchLimits
 from financial_research_agent.agent.quality import (
     ClaimKind, Completeness, QualityAssessment, QualityStatus, ResearchFinding, SourceAssessment,
     SupportStatus, evaluate_quality,
@@ -105,6 +106,8 @@ class ResearchReport(ResearchModel):
     start_date: date | None = None
     end_date: date | None = None
     as_of_date: date | None = None
+    event_reference_date: date | None = None
+    research_limits: ResearchLimits | None = None
     executive_summary: str
     executive_finding_id: str | None = None
     stop_reason: StopReason
@@ -243,6 +246,8 @@ def _summary(
         return "The intended research scope needs clarification."
     if quality.status is QualityStatus.UNSUPPORTED:
         return "The available sources cannot answer the original question."
+    if run.state.goal.event_reference_date and executive_finding:
+        return executive_finding.statement
     if any(finding.kind is ClaimKind.CAUSAL_CONCLUSION for finding in quality.unverified_claims):
         if any(finding.kind is ClaimKind.MARKET_RETURN for finding in quality.supported_findings):
             return "The recorded price movement is supported. Its cause remains unresolved."
@@ -346,6 +351,13 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
     executive_finding = None
     if state.goal.research_type in {ResearchType.PRICE_COMPARISON, ResearchType.CAUSAL_PRICE_MOVE}:
         executive_finding = next((finding for finding in supported if finding.kind is ClaimKind.MARKET_RETURN), None)
+    elif state.goal.event_reference_date:
+        if quality.goal_satisfied:
+            executive_finding = next((item for item in supported if " scheduled its " in item.statement), None)
+        else:
+            executive_finding = next((item for item in supported if "the issuer material reviewed" in item.statement), None)
+            if executive_finding is None and sum("Unofficial estimate" in item.statement for item in supported) == 1:
+                executive_finding = next(item for item in supported if "Unofficial estimate" in item.statement)
     completed = (run.stop_reason is StopReason.GOAL_SATISFIED and state.status is ResearchStatus.COMPLETED
                  and quality.goal_satisfied)
     stop_explanation = _STOP_EXPLANATIONS[run.stop_reason]
@@ -404,7 +416,8 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
         generated_at=utc_now(),
         question=state.goal.query, ticker=state.goal.ticker, company=state.goal.company,
         benchmark=state.goal.benchmark, start_date=state.goal.start_date, end_date=state.goal.end_date,
-        as_of_date=state.goal.as_of_date,
+        as_of_date=state.goal.as_of_date, event_reference_date=state.goal.event_reference_date,
+        research_limits=run.statistics.limits,
         executive_summary=_summary(run, quality, completed, executive_finding),
         executive_finding_id=executive_finding.finding_id if executive_finding else None,
         stop_reason=run.stop_reason, stop_explanation=stop_explanation, quality_status=quality.status,
@@ -420,6 +433,7 @@ def build_research_report(run: ResearchRun) -> ResearchReport:
         metrics=metrics,
         methodology=[
             "Findings were checked against their recorded observations and sources using the research quality gate.",
+            *state.goal.assumptions,
             *(
                 ["Price returns use the recorded endpoint sessions. Benchmark comparisons use aligned sessions."]
                 if any(isinstance(metric, MarketMetric) for metric in metrics) else []
@@ -516,6 +530,11 @@ def render_report_markdown(report: ResearchReport) -> str:
         lines.extend(["", f"**Requested interval** {_markdown_text(period)}"])
     if report.as_of_date:
         lines.extend(["", f"**As-of cutoff** {report.as_of_date} (inclusive UTC date)"])
+    if report.event_reference_date and report.event_reference_date != report.as_of_date:
+        lines.extend(["", f"**Upcoming event reference date** {report.event_reference_date}"])
+    if limits := report.research_limits:
+        lines.extend(["", f"**Research limits** {limits.max_steps} planning steps, {limits.max_tool_calls} tool calls, "
+                      f"{limits.max_llm_requests} model requests, {limits.runtime_seconds:g} seconds."])
     lines.extend(["", f"**Evidence quality** {report.quality_status.value.capitalize()}"])
     lines.extend(["", "## Executive summary"])
 
