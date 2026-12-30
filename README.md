@@ -172,11 +172,26 @@ Open web searches normally request five results within the configured cap.
 A search restricted to one domain can request fewer. The planner sees ranked
 unexamined sources separately from inspected pages. Only validated evidence can
 support report findings. See the [M9 design](docs/m9_design.md) and
-[offline validation](docs/m9a_validation.md). M9B and M9C remain planned.
-Live acceptance is pending.
+[offline validation](docs/m9a_validation.md). Live acceptance is pending.
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m evals.m9a
 # Optional serial loopback qwen3:8b with simulated research sources
 .\.venv\Scripts\python.exe -B -m evals.m9a --local
+```
+
+## M9B adaptive replanning and failure recovery
+
+After an unsuccessful inspection, the planner sees a compact outcome and any
+matching primary lead. A redundant proposal can use that registered source or,
+when coverage is missing, one untried document channel. A narrow document
+lookup can stop with a cited partial result. Evidence thresholds and budgets
+are unchanged. See the [offline comparisons and limits](docs/m9b_validation.md).
+M9C remains planned.
+
+```powershell
+$p = '.\.venv\Scripts\python.exe'
+& $p -B -m evals.m9b | & $p -B -m evals.m9b_compare
+# Optional serial loopback qwen3:8b, simulated research sources
+& $p -B -m evals.m9b --local | & $p -B -m evals.m9b_compare
 ```

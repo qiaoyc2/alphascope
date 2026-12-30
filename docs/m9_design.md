@@ -5,7 +5,7 @@ AlphaScope should find usable sources, spend the next request on a relevant docu
 | Stage | Responsibility | Status |
 | --- | --- | --- |
 | M9A | Discovery breadth, authority and relevance, retained alternatives, compact source selection | Implemented and evaluated offline. [Validation](m9a_validation.md) |
-| M9B | Adaptive replanning after failed, duplicate or rejected actions, distinct query generation, better use of open gaps and stop policy | Planned, unimplemented |
+| M9B | Adaptive replanning after failed, duplicate or rejected actions, distinct query generation, better use of open gaps and stop policy | Implemented and evaluated offline. [Validation](m9b_validation.md) |
 | M9C | Evidence sufficiency, useful partial reports, completion semantics, source-date labels and separately authorized end-to-end acceptance | Planned, unimplemented |
 
 ## Control and trust
@@ -24,6 +24,12 @@ For a validated open search, ToolRegistry authorizes the greater of five and the
 4. Use one visible representative per existing article group. A failed or unsupported extract can expose another mirror. An admitted story suppresses its mirrors for selection. This changes no duplicate evidence rules. The event guard can put one promising issuer ahead of a proposed extraction, retaining the existing two-URL ceiling. Choosing the leading issuer alone leaves its alternatives unspent.
 5. The recorded action documents selection and order. A failed action has an error and no invented per-page verdict. A successful action can still return missing, unsafe or unavailable pages. A bounded excerpt without an admitted finding is inspected but unverified. Only the quality gate links admitted evidence to supported findings. Attempt history is local to the run. No new retry path or persistent status is introduced.
 
+### Recovery
+
+Derive progress from the last result, its source assessment, admitted findings and ranked story representatives. Keep failure metadata separate from page status. The model sees a short hint alongside existing action, evidence and budget context. Python can redirect a redundant lookup to a matching unattempted primary. A repeat after an unsuccessful inspection with no viable lead can instead try an untested calendar, filing or newsroom channel. Keep validated date constraints and run the replacement through normal authorization. The search must leave capacity to inspect a result. A clean stop can be redirected to a concrete primary, never to a speculative new channel.
+
+For a simple undated issuer announcement or regulator filing lookup, a matching primary title and attributed claim can exhaust the actionable gap when no other primary or non-web recovery tool remains. Stop unresolved and preserve the finding. Sufficiency, authentication, source safety, deadlines and duplicate limits retain precedence. See the [decision policy, measured costs and exceptions](m9b_validation.md).
+
 ### Context and observability
 
 The planner gets at most four unexamined IDs, a remaining count and up to five separate inspection records. Titles are limited to 96 characters. General searches can include up to three title topics and an 80-character untrusted snippet outside historical as-of scope. Event lookups instead carry schedule signals. Only the last two inspections can include bounded grounded statements for general research. Full records remain in state. Existing goal, attempt, error, provenance and budget context stays in place. Character limits bound this projection but do not constitute an exact tokenizer guarantee.
@@ -32,4 +38,4 @@ Replay the captures and quality assessments to inspect the ordered signals, elig
 
 ## Deferred risks
 
-Local source names, abbreviated issuer domains, missing dates, calendar layouts and syndication heuristics can mislead the ranking. A page absent from the authorized results cannot be ranked. M9B should measure wasted searches while an eligible page is visible and distinguish that from missing coverage. M9C should assess whether qualified reports communicate scope and date provenance clearly. Live acceptance requires fresh authorization.
+Local source names, abbreviated issuer domains, missing dates, calendar layouts and syndication heuristics can mislead the ranking. A page absent from the authorized results cannot be ranked. M9B measures unnecessary discovery separately from missing coverage. M9C should assess whether qualified reports communicate scope and date provenance clearly. Live acceptance requires fresh authorization.

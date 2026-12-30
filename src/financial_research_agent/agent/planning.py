@@ -18,6 +18,7 @@ from financial_research_agent.agent.web_evidence import (
     LeadPriority, WebLeadRole, WebSourceAssessment, lead_priority,
 )
 from financial_research_agent.agent.premise import MovementReading, PremiseAssessment, assess_premise, recorded_movements
+from financial_research_agent.agent.recovery import refinement, same_lookup, single_lookup, web_progress
 from financial_research_agent.agent.state import (
     add_action, add_evidence, add_observation, add_research_gap, record_tool_result, resolve_research_gap,
 )
@@ -34,7 +35,7 @@ from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.planning import (
     TOOL_CAPABILITIES, action_fingerprint, action_signature, validate_tool_arguments, web_search_terms,
 )
-from financial_research_agent.tools.web_search import available_source_ids, search_capture
+from financial_research_agent.tools.web_search import attempted_source_ids, available_source_ids, search_capture
 
 if TYPE_CHECKING:
     from financial_research_agent.agent.quality import QualityAssessment
@@ -429,6 +430,11 @@ def _prompt(
                 "when available. The runtime supplies the scoped prices and benchmark arguments. "
                 "Leave hypothesis_updates empty until observations exist. "
             )
+        if (not scoped and quality and single_lookup(state) and state.tool_results
+                and state.tool_results[-1].tool_name in WEB_TOOLS):
+            progress = web_progress(state, quality, ranked_leads(state, quality))
+            if progress and progress.outcome != "new_candidate" and set(execution.available_tools) & WEB_TOOLS:
+                execution = execution.model_copy(update={"feedback": [*execution.feedback, progress.feedback()]})
         budget_context = "\nExecution budget and feedback:\n" + execution.model_copy(
             update={"available_tools": list(capabilities)},
         ).model_dump_json(exclude_none=True)
@@ -677,22 +683,25 @@ class ResearchPlanner:
                 adjustment = "Focused the comparison-only query on the proposed evidence gap."
                 correction = "web_query_focus"
                 arguments = focused
-        if tool and _covered(state, tool, arguments):
-            if tool is ToolName.WEB_SEARCH and execution and state.goal.event_reference_date:
-                alternative = _event_search_recovery(state, quality, execution)
-                if alternative:
-                    replacement, new_arguments = alternative
-                    return PlanningResult(
-                        decision=_decision(
-                            assessment, RecommendedAction.CONTINUE, GoalStatus.IN_PROGRESS,
-                            next_tool=replacement, tool_arguments=new_arguments,
-                            purpose="Investigate the remaining issuer schedule gap.",
-                            reason="An equivalent search was already attempted. A different source could resolve the gap.",
-                            information_gap=quality.remaining_needs[0] if quality and quality.remaining_needs else None,
-                        ),
-                        performance=generated.performance, correction_category="event_duplicate_recovery",
-                        adjustment="Replaced an equivalent search with a distinct schedule lookup.",
-                    )
+        duplicate = bool(tool and _covered(state, tool, arguments))
+        if (execution and quality and not proposal.hypothesis_updates and not proposal.hypothesis_ids
+                and ((tool is not None and proposal.purpose and proposal.information_gap
+                      and proposal.recommended_action is RecommendedAction.CONTINUE)
+                     or (proposal.recommended_action is RecommendedAction.STOP and not adjustment))):
+            alternative = _web_alternative(state, quality, execution, tool, arguments, duplicate)
+            if alternative:
+                replacement, new_arguments, category, reason = alternative
+                _validate_scope(state, assessment, replacement, new_arguments)
+                return PlanningResult(
+                    decision=_decision(
+                        assessment, RecommendedAction.CONTINUE, GoalStatus.IN_PROGRESS,
+                        next_tool=replacement, tool_arguments=new_arguments,
+                        purpose="Investigate the unresolved source gap.", reason=reason,
+                        information_gap=quality.remaining_needs[0] if quality.remaining_needs else reason,
+                    ),
+                    performance=generated.performance, correction_category=category, adjustment=reason,
+                )
+        if duplicate:
             return PlanningResult(
                 decision=_decision(
                     assessment, RecommendedAction.REVISE, GoalStatus.IN_PROGRESS, next_tool=None,
@@ -735,11 +744,67 @@ class ResearchPlanner:
         )
 
 
+def _web_alternative(
+    state: ResearchState, quality: QualityAssessment, execution: PlanningContext,
+    tool: ToolName | None, arguments: dict, duplicate: bool,
+) -> tuple[ToolName, dict, str, str] | None:
+    if not execution.tool_calls_remaining or not quality.recovery_tools:
+        return None
+    if tool == ToolName.WEB_SEARCH and duplicate and state.goal.event_reference_date:
+        legacy = _event_search_recovery(state, quality, execution)
+        if legacy:
+            return (*legacy, "event_duplicate_recovery", "Replaced an equivalent search with a distinct schedule lookup.")
+
+    if not single_lookup(state) or not state.tool_results or (tool is not None and tool not in WEB_TOOLS):
+        return None
+    leads = ranked_leads(state, quality)
+    progress = web_progress(state, quality, leads)
+    if not progress:
+        return None
+    # Never repurpose an unknown or partially invalid batch. Failed actions
+    # still consume their URL slots even if they returned no page records.
+    if tool == ToolName.WEB_EXTRACT:
+        if not set(arguments["source_ids"]) <= attempted_source_ids(state):
+            return None
+        duplicate = True
+    if not duplicate:
+        new_lead_stop = tool is None and progress.outcome == "new_candidate" and not quality.supported_findings
+        if not progress.unsuccessful_inspection and not new_lead_stop:
+            return None
+        if tool == ToolName.WEB_SEARCH and not same_lookup(state, arguments):
+            return None
+    if (progress.primary_id and ToolName.WEB_EXTRACT in execution.available_tools
+            and ToolName.WEB_EXTRACT in quality.recovery_tools):
+        args = _validated_arguments(state, ToolName.WEB_EXTRACT, {"source_ids": [progress.primary_id]})
+        if not _covered(state, ToolName.WEB_EXTRACT, args):
+            trigger = "duplicate" if duplicate else "stop" if tool is None else "similar search"
+            return (ToolName.WEB_EXTRACT, args, "retained_source",
+                    f"Replaced {trigger} after {progress.outcome} with a retained primary candidate.")
+    if (progress.missing_source and duplicate
+            and ToolName.WEB_SEARCH in execution.available_tools
+            and ToolName.WEB_SEARCH in quality.recovery_tools
+            and execution.steps_remaining and execution.llm_requests_remaining
+            and execution.tool_calls_remaining >= 2):
+        query = refinement(state)
+        if query:
+            previous = next(a.arguments for a in reversed(state.completed_actions)
+                            if a.tool_name == ToolName.WEB_SEARCH)
+            try:
+                args = _validated_arguments(state, ToolName.WEB_SEARCH, {**previous, "query": query})
+            except PlanValidationError:
+                return None
+            if not _covered(state, ToolName.WEB_SEARCH, args):
+                return (ToolName.WEB_SEARCH, args, "source_refinement",
+                        f"Replaced duplicate after {progress.outcome} with an untried primary document search.")
+    return None
+
+
 def _event_search_recovery(
     state: ResearchState, quality: QualityAssessment | None, execution: PlanningContext,
 ) -> tuple[ToolName, dict] | None:
     if ToolName.WEB_EXTRACT in execution.available_tools:
-        candidate = next((row for row in _event_leads(state, quality) if row.schedule_lead), None)
+        candidate = next((lead.source for lead in ranked_leads(state, quality)
+                          if lead.period_match and lead.source.schedule_lead), None)
         if candidate:
             tool = ToolName.WEB_EXTRACT
             return tool, _validated_arguments(state, tool, {"source_ids": [candidate.source_id]})

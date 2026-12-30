@@ -22,12 +22,13 @@ from financial_research_agent.agent.hypotheses import (
 )
 from financial_research_agent.agent.observe import observe_result
 from financial_research_agent.agent.planning import (
-    GoalStatus, PlanDecision, PlanningContext, PlanValidationError, ResearchPlanner, record_plan,
+    GoalStatus, PlanDecision, PlanningContext, PlanValidationError, ResearchPlanner, ranked_leads, record_plan,
 )
 from financial_research_agent.agent.premise import PremiseAssessment
 from financial_research_agent.agent.quality import (
     ClaimKind, Completeness, Disposition, QualityAssessment, QualityStatus, evaluate_quality,
 )
+from financial_research_agent.agent.recovery import reviewed_document
 from financial_research_agent.agent.state import add_research_gap, finish_research
 from financial_research_agent.execution import ResearchCancelled, RunControl
 from financial_research_agent.llm_decision import RecommendedAction
@@ -410,6 +411,12 @@ class ResearchRunner:
             reason, detail = StopReason.GOAL_SATISFIED, quality.reasons[0]
         elif goal.event_reference_date and quality.recommended_disposition is Disposition.STOP_UNRESOLVED:
             reason, detail = StopReason.INSUFFICIENT_EVIDENCE, quality.reasons[-1]
+        elif (step and step.authorized_tool == ToolName.WEB_EXTRACT and quality.supported_findings
+              and not quality.goal_satisfied and not quality.contradictions
+              and set(quality.recovery_tools) <= WEB_TOOLS
+              and reviewed_document(progress.state, quality, ranked_leads(progress.state, quality))):
+            return (StopReason.INSUFFICIENT_EVIDENCE,
+                    "The matching primary document was reviewed. No distinct primary lead remains for this lookup.")
         else:
             return None
         progress.quality_gate_terminated = True
@@ -531,6 +538,14 @@ class ResearchRunner:
             step.contract_valid = True
         budget.remaining_time()
         if tool is ToolName.WEB_SEARCH:
+            # Recheck after inference including any provider retries. A recovery
+            # search needs a later planning decision and tool call for inspection.
+            if ((before.goal.event_reference_date or any(a.tool_name in WEB_TOOLS for a in before.completed_actions))
+                    and (step.number >= budget.limits.max_steps
+                         or budget.llm_requests >= budget.limits.max_llm_requests
+                         or before.tool_call_count + 2 > budget.limits.max_tool_calls)):
+                step.validation = "budget_exhausted"
+                return StopReason.BUDGET_EXHAUSTED, "Insufficient capacity to inspect a new search result."
             requested = decision.tool_arguments["max_results"]
             effective = args["max_results"]
             if requested != effective:

@@ -60,11 +60,14 @@ class ToolRegistry:
     def available(self, state: ResearchState, budget: RunBudget) -> tuple[ToolName, ...]:
         if self.web is None:
             return self.enabled
+        needs_inspection = state.goal.event_reference_date or any(
+            action.tool_name in WEB_TOOLS for action in state.completed_actions
+        )
         return tuple(tool for tool in self.enabled if tool not in WEB_TOOLS or (
             state.goal.research_type is not ResearchType.PRICE_COMPARISON
-            # A search lead cannot settle an upcoming date. Leave enough credit
+            # A search lead cannot settle an event or recovery gap. Leave enough credit
             # and URL capacity to examine at least one result.
-            and (tool is not ToolName.WEB_SEARCH or not state.goal.event_reference_date
+            and (tool is not ToolName.WEB_SEARCH or not needs_inspection
                  or budget.web_available(tool, self.web.provider.search_credit_cost
                                          + self.web.provider.extraction_credit_cost(1), self.web.settings, urls=1))
             and self.web.available(tool, budget)
