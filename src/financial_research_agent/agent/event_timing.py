@@ -83,7 +83,7 @@ def upcoming_event(query: str) -> str | None:
     return next((name for name, pattern in _EVENT_TYPES.items() if re.search(pattern, query, re.I)), None)
 
 
-def _same_period(goal: ResearchGoal, title: str, clause: str) -> bool:
+def matches_event_period(goal: ResearchGoal, title: str, clause: str) -> bool:
     years = set(_FISCAL.findall(goal.query))
     if years and set(_FISCAL.findall(clause) or _FISCAL.findall(title)) != years:
         return False
@@ -171,7 +171,7 @@ def schedule_timing(
             event = re.search(_EVENT_TYPES[related], clause, re.I)
         if (not event or _EMBEDDED_INSTRUCTION.search(clause)
             or not (mentions_subject(clause) or (primary and re.search(r"\b(?:we|our)\b", clause, re.I)))
-            or not _same_period(goal, title, clause)):
+            or not matches_event_period(goal, title, clause)):
             continue
         relevant |= not related_event
         if _NEGATED.search(clause):

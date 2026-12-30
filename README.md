@@ -165,3 +165,18 @@ the local API on port 8000. Use `npm --prefix frontend run build` and
 `npm --prefix frontend start` for a production
 build. See the [M8B validation guide](docs/m8b_validation.md) for the isolated
 fixture workflow, generated types, browser tests, and screenshots.
+
+## M9A evidence discovery and source selection
+
+Open web searches normally request five results within the configured cap.
+A search restricted to one domain can request fewer. The planner sees ranked
+unexamined sources separately from inspected pages. Only validated evidence can
+support report findings. See the [M9 design](docs/m9_design.md) and
+[offline validation](docs/m9a_validation.md). M9B and M9C remain planned.
+Live acceptance is pending.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m evals.m9a
+# Optional serial loopback qwen3:8b with simulated research sources
+.\.venv\Scripts\python.exe -B -m evals.m9a --local
+```

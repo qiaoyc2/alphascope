@@ -530,6 +530,12 @@ class ResearchRunner:
         if step.contract_valid is None:
             step.contract_valid = True
         budget.remaining_time()
+        if tool is ToolName.WEB_SEARCH:
+            requested = decision.tool_arguments["max_results"]
+            effective = args["max_results"]
+            if requested != effective:
+                note = f"Search max_results adjusted from {requested} to {effective}."
+                step.note = f"{step.note} {note}" if step.note else note
         progress.state = record_plan(before, decision.model_copy(update={"tool_arguments": args}))
         action = progress.state.planned_actions[-1]
         step.action_id = action.action_id

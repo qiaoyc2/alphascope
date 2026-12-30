@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field
-from financial_research_agent.agent.event_timing import EventDateStatus, EventTiming, event_terms, schedule_timing, upcoming_event
+from financial_research_agent.agent.event_timing import (
+    EventDateStatus, EventTiming, event_terms, matches_event_period, schedule_timing, upcoming_event,
+)
 
 from financial_research_agent.models import ResearchGoal, ResearchModel, ResearchState, ResearchType, ToolResult
 from financial_research_agent.providers.web_search import Extraction, SearchHit, SourceClass, WebDate
@@ -121,6 +124,43 @@ def _issuer_source(goal: ResearchGoal, hit: SearchHit) -> bool:
         and _ISSUER_SECTION.search(".".join(labels[:-suffix - 1]) + "/" + url.path.lstrip("/"))
         and _mentions_subject(hit.title, goal, benchmark=False)
     )
+
+
+@dataclass(frozen=True)
+class LeadPriority:
+    """Discovery signals only. No claim or evidence eligibility follows from this ordering."""
+
+    source: WebSourceAssessment
+    authority: str
+    title_topics: tuple[str, ...]
+    period_match: bool
+    subject_in_title: bool
+    snippet: str
+
+    def order(self) -> tuple:
+        row = self.source
+        # Suitability outranks authority. Within the same class of useful
+        # document, prefer target-specific primary material, then freshness.
+        return (
+            not self.period_match, not row.schedule_lead, row.lead_role != WebLeadRole.DIRECT,
+            not self.subject_in_title, not self.title_topics, self.authority == "other",
+            -len(self.title_topics), -(row.publication.day.toordinal() if row.publication else 0),
+            row.source_id,
+        )
+
+
+def lead_priority(goal: ResearchGoal, hit: SearchHit, row: WebSourceAssessment) -> LeadPriority:
+    subject = _mentions_subject(hit.title, goal, benchmark=False)
+    authority = "other"
+    if subject and _issuer_source(goal, hit):
+        authority = "issuer"
+    elif subject and hit.source_class in {SourceClass.SEC, SourceClass.GOVERNMENT}:
+        authority = "regulator"
+    scope = {term for name in (goal.company, goal.ticker, goal.benchmark) if name for term in web_search_terms(name)}
+    topics = set(web_search_terms(goal.query)) - scope - {"next", "upcoming", "s", "official"}
+    matched = tuple(sorted(topics.intersection(web_search_terms(hit.title))))
+    period = matches_event_period(goal, hit.title, hit.snippet)
+    return LeadPriority(row, authority, matched, period, subject, hit.snippet[:80])
 
 
 def assess_web_record(

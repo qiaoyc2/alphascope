@@ -84,7 +84,13 @@ class ToolRegistry:
         try:
             args = validate_tool_arguments(tool, arguments, state)
             if tool is ToolName.WEB_SEARCH and self.web is not None:
-                args["max_results"] = min(args["max_results"], self.web.settings.max_results)
+                # A single restricted domain signals a targeted lookup. For open
+                # discovery keep the normal five-result breadth, subject to the
+                # operator's cap. Search identity deliberately ignores breadth.
+                count = args["max_results"]
+                if len(args["include_domains"]) != 1:
+                    count = max(count, 5)
+                args["max_results"] = min(count, self.web.settings.max_results)
             if tool is ToolName.WEB_EXTRACT:
                 for source_id in args["source_ids"]:
                     source_for_extraction(state, source_id)

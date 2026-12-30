@@ -14,7 +14,9 @@ from financial_research_agent.agent.event_timing import EventDateStatus, upcomin
 from financial_research_agent.agent.hypotheses import (
     HypothesisUpdate, apply_hypothesis_update, incomplete_sec_excerpt,
 )
-from financial_research_agent.agent.web_evidence import PRIMARY_CLASSES, WebLeadRole, WebSourceAssessment
+from financial_research_agent.agent.web_evidence import (
+    LeadPriority, WebLeadRole, WebSourceAssessment, lead_priority,
+)
 from financial_research_agent.agent.premise import MovementReading, PremiseAssessment, assess_premise, recorded_movements
 from financial_research_agent.agent.state import (
     add_action, add_evidence, add_observation, add_research_gap, record_tool_result, resolve_research_gap,
@@ -32,7 +34,7 @@ from financial_research_agent.tools import ToolName
 from financial_research_agent.tools.planning import (
     TOOL_CAPABILITIES, action_fingerprint, action_signature, validate_tool_arguments, web_search_terms,
 )
-from financial_research_agent.tools.web_search import available_source_ids, extract_capture, search_capture
+from financial_research_agent.tools.web_search import available_source_ids, search_capture
 
 if TYPE_CHECKING:
     from financial_research_agent.agent.quality import QualityAssessment
@@ -168,96 +170,93 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _web_context(state: ResearchState, quality: QualityAssessment | None) -> str:
-    if state.goal.event_reference_date:
-        return _event_web_context(state, quality)
+def _admitted_by_url(state: ResearchState, quality: QualityAssessment | None) -> dict[str, Evidence]:
+    admitted = {key for finding in quality.supported_findings for key in finding.evidence_ids} if quality else set()
+    return {str(item.source_url): item for item in state.evidence if item.evidence_id in admitted}
+
+
+def ranked_leads(state: ResearchState, quality: QualityAssessment | None) -> list[LeadPriority]:
+    """Rank registered, unattempted documents. Keep one visible representative per story."""
+    if not quality:
+        return []
     available = available_source_ids(state)
-    records = []
-    known = set()
-    assessments = {source.result_id: source for source in quality.sources} if quality else {}
-    for result in reversed(state.tool_results):
-        if not result.success or result.tool_name not in WEB_TOOLS:
-            continue
-        assessment = assessments.get(result.result_id)
-        if assessment is None or not assessment.web_sources:
-            continue
-        by_id = {record.source_id: record for record in assessment.web_sources}
-        if result.tool_name == ToolName.WEB_SEARCH:
+    hits = {}
+    for result in state.tool_results:
+        if result.success and result.tool_name == ToolName.WEB_SEARCH:
             for hit in search_capture(result).hits:
-                coverage = by_id[hit.source_id]
-                if hit.source_id in known or hit.source_id not in available or coverage.duplicate_of:
-                    continue
-                records.append({
-                    "source_id": hit.source_id, "stage": "search", "title": hit.title[:140],
-                    "classification": hit.source_class, "date_scope": coverage.date_scope,
-                    "lead_role": coverage.lead_role, "matched_topics": coverage.matched_topics,
-                    "provider_date": hit.publication.day.isoformat() if hit.publication else None,
-                    "snippet": "" if state.goal.as_of_date else hit.snippet[:120],
-                })
-                known.add(hit.source_id)
+                hits.setdefault(hit.source_id, hit)  # Same record as registered_source.
+    candidates = {}
+    covered = set()
+    verified_urls = _admitted_by_url(state, quality)
+    for source in quality.sources:
+        for row in source.web_sources:
+            if row.stage == "extraction":
+                if row.url in verified_urls:
+                    covered.add(row.duplicate_of or row.source_id)
+                continue
+            if row.source_id not in available or not row.as_of_eligible or not row.relevant:
+                continue
+            if state.goal.event_reference_date and row.lead_role != WebLeadRole.DIRECT:
+                continue
+            if row.source_id not in candidates:
+                candidates[row.source_id] = lead_priority(state.goal, hits[row.source_id], row)
+    ranked = []
+    for lead in sorted(candidates.values(), key=LeadPriority.order):
+        group = lead.source.duplicate_of or lead.source.source_id
+        if group not in covered:
+            ranked.append(lead)
+            covered.add(group)
+    return ranked
+
+
+def _web_context(state: ResearchState, quality: QualityAssessment | None) -> str:
+    leads = ranked_leads(state, quality)
+    unexamined = []
+    for lead in leads[:4]:
+        row = lead.source
+        entry = {
+            "source_id": row.source_id, "title": row.title[:96], "authority": lead.authority,
+            "lead_role": row.lead_role, "provider_date": row.publication.day.isoformat() if row.publication else None,
+        }
+        if state.goal.event_reference_date:
+            entry["schedule_lead"] = row.schedule_lead
         else:
-            for item in extract_capture(result).sources:
-                coverage = by_id[item.source_id]
-                if item.source_id in known or not coverage.as_of_eligible or coverage.duplicate_of:
-                    continue
-                known.add(item.source_id)
-                observation = assessment.observation_id
-                usable = {check.evidence_id for check in quality.evidence_checks if check.valid and not check.duplicate_of}
-                evidence = [
-                    {"id": item.evidence_id, "grounded_statement": item.claim[:235]}
-                    for item in state.evidence if observation in item.observation_ids and item.evidence_id in usable
-                    and str(item.source_url) == coverage.url
-                ]
-                records.append({
-                    "stage": "extraction", "status": item.status,
-                    "date_scope": coverage.date_scope, "observation_id": observation,
-                    "evidence": evidence[:1],
-                    "excerpt": item.excerpt[:280] if state.goal.as_of_date is None else "",
-                })
-    records.sort(key=lambda row: (
-        row["stage"] != "extraction",
-        {WebLeadRole.DIRECT: 0, WebLeadRole.CONTEXT: 1}.get(row.get("lead_role"), 2),
-        row.get("classification") not in PRIMARY_CLASSES,
-    ))
-    return _json(records[:5]).replace("<", "\\u003c").replace(">", "\\u003e")
+            if not state.goal.as_of_date:
+                entry["snippet"] = lead.snippet
+            entry["topics"] = [term[:24] for term in lead.title_topics[:3]]
+        if not lead.period_match:
+            entry["period_match"] = False
+        unexamined.append(entry)
+
+    evidence = _admitted_by_url(state, quality)
+    inspected = []
+    for source in quality.sources if quality else ():
+        for row in source.web_sources:
+            if row.stage != "extraction":
+                continue
+            item = evidence.get(row.url)
+            entry = {"source_id": row.source_id, "status": row.content_status}
+            if row.content_status == "bounded_excerpt" and not item:
+                entry["status"] = "inspected_unverified"
+            if state.goal.event_reference_date:
+                entry["issuer_candidate"] = row.issuer_candidate
+                if row.event_timing:
+                    entry.update(timing=row.event_timing.status, event_date=row.event_timing.label)
+            if item:
+                entry["evidence"] = {"id": item.evidence_id}
+                if not state.goal.event_reference_date:
+                    entry["evidence"]["grounded_statement"] = item.claim[:180]
+            inspected.append(entry)
+    # Keep IDs for updates, but bound repeated statements across extractions.
+    for entry in inspected[:-2]:
+        if "evidence" in entry:
+            entry["evidence"].pop("grounded_statement", None)
+    summary = {"unexamined": unexamined, "more": len(leads) - len(unexamined), "investigated": inspected[-5:]}
+    return _json(summary).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
 def _event_leads(state: ResearchState, quality: QualityAssessment | None) -> list[WebSourceAssessment]:
-    available = available_source_ids(state)
-    leads = {}
-    for source in quality.sources if quality else ():
-        for row in source.web_sources:
-            if (row.stage == "search" and row.source_id in available and not row.duplicate_of
-                and row.lead_role is WebLeadRole.DIRECT):
-                leads[row.source_id] = row
-    return sorted(leads.values(), key=lambda row: (
-        not row.schedule_lead, not row.issuer_candidate,
-        -(row.publication.day.toordinal() if row.publication else 0),
-    ))
-
-
-def _event_web_context(state: ResearchState, quality: QualityAssessment | None) -> str:
-    inspected = {}
-    for source in quality.sources if quality else ():
-        for row in source.web_sources:
-            if row.stage == "extraction":
-                timing = row.event_timing
-                inspected[row.source_id] = {
-                    "source_id": row.source_id, "issuer_candidate": row.issuer_candidate,
-                    "timing": timing.status if timing else row.content_status,
-                    "event_date": timing.label if timing else None,
-                }
-    leads = _event_leads(state, quality)
-    summary = {
-        "unexamined": [
-            {"source_id": row.source_id, "issuer_candidate": row.issuer_candidate,
-             "schedule_lead": row.schedule_lead, "title": row.title[:105],
-             "provider_date": row.publication.day.isoformat() if row.publication else None}
-            for row in leads[:4]
-        ],
-        "investigated": list(inspected.values()),
-    }
-    return _json(summary).replace("<", "\\u003c").replace(">", "\\u003e")
+    return [lead.source for lead in ranked_leads(state, quality)]
 
 
 def _prioritize_event_extraction(
@@ -269,8 +268,10 @@ def _prioritize_event_extraction(
     if not set(selected) <= available_source_ids(state):
         return arguments
     leads = _event_leads(state, quality)
-    ranked = [row.source_id for row in leads
-              if (row.schedule_lead and row.issuer_candidate) or row.source_id in selected]
+    # Surface at most one additional issuer. Do not spend the next URL
+    # merely because another issuer notice was also discovered.
+    issuer = next((row.source_id for row in leads if row.schedule_lead and row.issuer_candidate), None)
+    ranked = [row.source_id for row in leads if row.source_id == issuer or row.source_id in selected]
     remaining = (execution.event_web_remaining or {}).get("extraction_urls", 0)
     if remaining < 1:
         return arguments
@@ -440,6 +441,10 @@ def _prompt(
                     "Include the equity issuer or ticker and the event terms. Avoid restating the original "
                     "comparison as a query or searching only for the benchmark's returns. "
                 )
+            mode += (
+                "Omit max_results for discovery. Unexamined IDs are ranked by relevance and source authority. "
+                "Inspect the best matching ID first. Only evidence IDs denote admitted support. "
+            )
             if state.goal.event_reference_date:
                 mode += (
                     "For the upcoming event, use web_search with topic general and query the issuer, event, "
